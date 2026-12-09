@@ -51,6 +51,17 @@ public:
     queue_.pop();
   }
 
+  // 非阻塞弹出：队列空时立即返回 false，不等待。
+  // 供 imu_at() 等"不能阻塞主循环"的场景使用（2026-12-09 加）。
+  bool try_pop(T & value)
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (queue_.empty()) return false;
+    value = std::move(queue_.front());
+    queue_.pop();
+    return true;
+  }
+
   T pop()
   {
     std::unique_lock<std::mutex> lock(mutex_);
