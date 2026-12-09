@@ -52,10 +52,37 @@ max_rectangular_error: 40
 # min_confidence 已上移到"神经网络参数"段，全文件只保留一处（见该处注释）
 
 #####-----cboard参数-----#####
-quaternion_canid: 0x01
-bullet_speed_canid: 0x110
-send_canid: 0xff
-can_interface: "can0"
+# 2026-12-09：CAN 换 TTL 串口。帧格式与 new_detect_test 完全一致。
+# 电控只能执行增量，视觉侧做 PID（绝对目标角 - 反馈当前角 -> 相对增量）。
+#   云台 -> 视觉(反馈, '*' 结尾):  yaw <deg> pitch <deg> *
+#     最简帧就是两个浮点数，如 "-12.35 3.80 *"；带标签扩展帧也兼容。
+#   视觉 -> 云台(增量, '#' 结尾):  r <dyaw_deg> <dpitch_deg> #
+# 符号：yaw 左+右-，pitch 下+上-，单位一律是度。
+# ⚠️ 电控那边不要再做伺服（双环串联会震荡）。
+# ⚠️ 联调前提：电控必须先上电并持续发反馈帧(建议 >=50Hz)，否则视觉启动会卡在等反馈。
+serial_port: "/dev/ttyUSB0"
+serial_baud: 115200
+
+# 简易云台没有裁判系统弹速帧，但弹道解算必须要弹速，否则永远不出瞄准角。
+# ⚠️ 必须按真车实测弹速改这个值（常见 15/18/25/30 m/s）。
+# 若反馈帧带了 speed 字段会覆盖它。
+default_bullet_speed: 15.0
+
+# PID 参数（参考 new_detect_test 的 SerialPidConfig 默认）
+pid_yaw_kp: 0.42
+pid_yaw_ki: 0.05
+pid_yaw_kd: 0.010
+pid_yaw_i_zone: 3.0
+pid_yaw_i_max: 1.0
+pid_yaw_deadband: 0.12
+pid_yaw_max_out: 30.0
+pid_pitch_kp: 0.38
+pid_pitch_ki: 0.00
+pid_pitch_kd: 0.008
+pid_pitch_i_zone: 2.0
+pid_pitch_i_max: 0.5
+pid_pitch_deadband: 0.12
+pid_pitch_max_out: 10.0
 
 #####-----tracker参数-----#####
 min_detect_count: 5
