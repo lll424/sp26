@@ -98,6 +98,10 @@ single_armor_test: true
 #####-----aimer参数-----#####
 yaw_offset: -1.0
 pitch_offset: -1.0
+# 枪口相对相机光心的竖直偏移（米），枪口比相机高为正。
+# 彻底解法：弹道解算从枪口出发，解决"枪口比相机高导致实弹偏高"。
+# ⚠️ 按实际安装量测后填（枪口比相机高 5cm → 0.05）。
+muzzle_height: 0.05
 comming_angle: 60
 leaving_angle: 20
 decision_speed: 8

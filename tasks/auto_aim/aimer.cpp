@@ -28,6 +28,10 @@ Aimer::Aimer(const std::string & config_path)
     right_yaw_offset_ = yaml["right_yaw_offset"].as<double>() / 57.3;  // degree to rad
     tools::logger()->info("[Aimer] successfully loading shootmode");
   }
+
+  // 枪口竖直偏移（m），枪口比相机高为正。用于让弹道解算从枪口出发，
+  // 彻底解决「枪口比相机高导致实弹偏高」的问题（随距离变化的角偏，pitch_offset 补不了）。
+  if (yaml["muzzle_height"]) muzzle_height_ = yaml["muzzle_height"].as<double>();
 }
 
 io::Command Aimer::aim(
@@ -161,7 +165,9 @@ io::Command Aimer::aim(
 
   Eigen::Vector3d xyz0 = aim_point0.xyza.head(3);
   auto d0 = std::sqrt(xyz0[0] * xyz0[0] + xyz0[1] * xyz0[1]);
-  tools::Trajectory trajectory0(bullet_speed, d0, xyz0[2]);
+  // 枪口偏移修正：弹道 h 以枪口为出发点。枪口比相机高 muzzle_height_，
+  // 目标相对枪口的竖直高度 = 目标相对相机 - muzzle_height_。
+  tools::Trajectory trajectory0(bullet_speed, d0, xyz0[2] - muzzle_height_);
   if (trajectory0.unsolvable) {
     tools::logger()->debug(
       "[Aimer] Unsolvable trajectory0: {:.2f} {:.2f} {:.2f}", bullet_speed, d0, xyz0[2]);
@@ -205,7 +211,8 @@ io::Command Aimer::aim(
     }
 
     double d = std::sqrt(xyz.x() * xyz.x() + xyz.y() * xyz.y());
-    current_traj = tools::Trajectory(bullet_speed, d, xyz.z());
+    // 枪口偏移修正，同上：h 以枪口为出发点
+    current_traj = tools::Trajectory(bullet_speed, d, xyz.z() - muzzle_height_);
 
     // 检查弹道是否可解
     if (current_traj.unsolvable) {

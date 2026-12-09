@@ -107,6 +107,8 @@ outpost_max_temp_lost_count: 75
 #####-----aimer参数-----#####
 yaw_offset: -0.8 # degree -2.5
 pitch_offset: -1  # degree 2
+# 枪口相对相机光心的竖直偏移（米），枪口比相机高为正。彻底解法，按实测填。
+muzzle_height: 0.05
 comming_angle: 60 # degree
 leaving_angle: 20 # degree
 left_yaw_offset: -1
