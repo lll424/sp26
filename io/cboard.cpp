@@ -176,12 +176,29 @@ bool CBoard::parse_feedback(const std::string & pkt)
 
 Eigen::Quaterniond CBoard::imu_at(std::chrono::steady_clock::time_point timestamp)
 {
-  if (data_behind_.timestamp < timestamp) data_ahead_ = data_behind_;
+  // 2026-12-09 关键修复：原实现用 queue_.pop()（无条件阻塞）消费姿态，
+  // 在 CAN 时代电控高频灌四元数，pop 从不阻塞，没问题；
+  // 改成串口后反馈帧率低（socat 模拟 100Hz / 真电控可能更低），
+  // imu_at 每帧被主循环调用，队列被取空时会卡死等下一帧，把主循环拖慢，
+  // 连带检测器 16 帧队列堆满 → 画面滞后约半秒。
+  // 改为：先把队列里积压的帧全部排干（非阻塞），再按时间戳插值；
+  // 若数据不足（<2 帧或时间戳没跨过目标时刻），直接返回最新可用一帧，
+  // 绝不阻塞主循环。
+  IMUData d;
+  while (queue_.try_pop(d)) {
+    if (d.timestamp <= timestamp) data_ahead_ = d;
+    else {
+      data_behind_ = d;
+      break;
+    }
+  }
 
-  while (true) {
-    queue_.pop(data_behind_);
-    if (data_behind_.timestamp > timestamp) break;
-    data_ahead_ = data_behind_;
+  // data_behind_ 是"第一个晚于 timestamp"的帧，data_ahead_ 是它前面最近的一帧
+  if (data_behind_.timestamp <= timestamp) {
+    // 没有足够新的数据，直接用最新一帧，不插值、不阻塞
+    const IMUData & latest = (data_behind_.timestamp > data_ahead_.timestamp) ? data_behind_ : data_ahead_;
+    if (latest.timestamp.time_since_epoch().count() == 0) return Eigen::Quaterniond::Identity();
+    return latest.q.normalized();
   }
 
   Eigen::Quaterniond q_a = data_ahead_.q.normalized();
@@ -192,7 +209,10 @@ Eigen::Quaterniond CBoard::imu_at(std::chrono::steady_clock::time_point timestam
   std::chrono::duration<double> t_ab = t_b - t_a;
   std::chrono::duration<double> t_ac = t_c - t_a;
 
+  if (t_ab.count() <= 1e-9) return q_b;
+
   auto k = t_ac / t_ab;
+  k = std::clamp(k, 0.0, 1.0);
   Eigen::Quaterniond q_c = q_a.slerp(k, q_b).normalized();
 
   return q_c;

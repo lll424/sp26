@@ -72,10 +72,10 @@ public:
 private:
   struct IMUData
   {
-    Eigen::Quaterniond q;      // 由 yaw/pitch 构造（roll 假设为 0）
-    double yaw_deg;            // 原始欧拉角，增量闭环要用
-    double pitch_deg;
-    std::chrono::steady_clock::time_point timestamp;
+    Eigen::Quaterniond q = Eigen::Quaterniond::Identity();
+    double yaw_deg = 0.0;
+    double pitch_deg = 0.0;
+    std::chrono::steady_clock::time_point timestamp{};
   };
 
   // 单轴 PID 状态，实现参考 new_detect_test/include/tav_pose/ttl_serial.hpp 的 PidAxisState
