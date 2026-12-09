@@ -41,6 +41,11 @@ private:
   double pitch_offset_;
   double comming_angle_;
   double leaving_angle_;
+  // 枪口相对相机光心的竖直偏移（m），枪口比相机高为正。
+  // 彻底解法：弹道解算的 h 应该以「枪口」为出发点，而不是相机光心。
+  // 枪口比相机高 muzzle_height 时，目标相对枪口的竖直高度 = 目标相对相机 - muzzle_height。
+  // 不加这一项，程序按相机光心算弹道，枪口实际更高 → 实弹整体偏高。
+  double muzzle_height_ = 0.0;
   double lock_id_ = -1;
   double high_speed_delay_time_;
   double low_speed_delay_time_;
