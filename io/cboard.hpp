@@ -18,6 +18,11 @@
 #include "tools/logger.hpp"
 #include "tools/thread_safe_queue.hpp"
 
+// 原 socketcan.hpp 在全局作用域提供了这句 using，本工程多处源码直接用 chrono 字面量
+// （1ms / 10us 等）依赖它。删除 CAN 后必须保留，否则 handeye_test.cpp 等会因
+// 找不到 operator""ms 而编译失败。此处恢复与改动前一致的行为。
+using namespace std::chrono_literals;
+
 namespace io
 {
 enum Mode
