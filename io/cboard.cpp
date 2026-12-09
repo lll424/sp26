@@ -176,46 +176,60 @@ bool CBoard::parse_feedback(const std::string & pkt)
 
 Eigen::Quaterniond CBoard::imu_at(std::chrono::steady_clock::time_point timestamp)
 {
-  // 2026-12-09 关键修复：原实现用 queue_.pop()（无条件阻塞）消费姿态，
-  // 在 CAN 时代电控高频灌四元数，pop 从不阻塞，没问题；
-  // 改成串口后反馈帧率低（socat 模拟 100Hz / 真电控可能更低），
-  // imu_at 每帧被主循环调用，队列被取空时会卡死等下一帧，把主循环拖慢，
-  // 连带检测器 16 帧队列堆满 → 画面滞后约半秒。
-  // 改为：先把队列里积压的帧全部排干（非阻塞），再按时间戳插值；
-  // 若数据不足（<2 帧或时间戳没跨过目标时刻），直接返回最新可用一帧，
-  // 绝不阻塞主循环。
+  // 2026-12-09 三次修复，最终版：
+  // 背景：改成串口后，姿态来自电控反馈帧；socat/真电控的反馈帧率（≥100Hz）
+  //   通常远高于相机帧率（~30Hz），所以相机帧的 timestamp 往往比所有反馈帧都旧。
+  // 正确语义：相机与云台刚性连接，用「最新的反馈姿态」就足够准，无需插值。
+  //
+  // 之前两版的 bug 根源：用跨帧残留的 data_ahead_/data_behind_ 做插值基准，
+  //   残留值一旦变旧/错位，姿态就被锁死或算错，表现为「板子移动后红框停在原地」。
+  //
+  // 最终做法：全部用局部变量，每帧独立重算，绝不依赖跨帧残留：
+  //   1) 把队列里 ≤ timestamp 的帧滚动到 local_ahead（最新的一帧）；
+  //   2) 第一个 > timestamp 的帧记为 local_behind 并停；
+  //   3) 若本轮滚出过 ahead 且有 behind，才做插值；否则直接用最新可用帧。
+  //   这样既不会阻塞，也不会锁死，每帧都是最新数据。
+  IMUData local_ahead;
+  IMUData local_behind;
+  bool has_ahead = false;
+  bool has_behind = false;
+
   IMUData d;
   while (queue_.try_pop(d)) {
-    if (d.timestamp <= timestamp) data_ahead_ = d;
-    else {
-      data_behind_ = d;
+    if (d.timestamp <= timestamp) {
+      local_ahead = d;
+      has_ahead = true;
+    } else {
+      local_behind = d;
+      has_behind = true;
       break;
     }
   }
 
-  // data_behind_ 是"第一个晚于 timestamp"的帧，data_ahead_ 是它前面最近的一帧
-  if (data_behind_.timestamp <= timestamp) {
-    // 没有足够新的数据，直接用最新一帧，不插值、不阻塞
-    const IMUData & latest = (data_behind_.timestamp > data_ahead_.timestamp) ? data_behind_ : data_ahead_;
-    if (latest.timestamp.time_since_epoch().count() == 0) return Eigen::Quaterniond::Identity();
-    return latest.q.normalized();
+  // 优先：有 behind（比 timestamp 新的帧）时，用 behind 之前的最近一帧做插值
+  if (has_behind) {
+    if (has_ahead) {
+      // 本轮真的滚出了夹住 timestamp 的两帧 → 插值
+      Eigen::Quaterniond q_a = local_ahead.q.normalized();
+      Eigen::Quaterniond q_b = local_behind.q.normalized();
+      auto t_a = local_ahead.timestamp;
+      auto t_b = local_behind.timestamp;
+      std::chrono::duration<double> t_ab = t_b - t_a;
+      if (t_ab.count() > 1e-9) {
+        std::chrono::duration<double> t_ac = timestamp - t_a;
+        double k = std::clamp(t_ac / t_ab, 0.0, 1.0);
+        return q_a.slerp(k, q_b).normalized();
+      }
+    }
+    // 没有 ahead（反馈帧普遍比相机帧新）→ 直接用最新 behind，这是正确语义
+    return local_behind.q.normalized();
   }
 
-  Eigen::Quaterniond q_a = data_ahead_.q.normalized();
-  Eigen::Quaterniond q_b = data_behind_.q.normalized();
-  auto t_a = data_ahead_.timestamp;
-  auto t_b = data_behind_.timestamp;
-  auto t_c = timestamp;
-  std::chrono::duration<double> t_ab = t_b - t_a;
-  std::chrono::duration<double> t_ac = t_c - t_a;
+  // 没有 behind：队列里的帧都比 timestamp 旧 → 用滚出的最新 ahead
+  if (has_ahead) return local_ahead.q.normalized();
 
-  if (t_ab.count() <= 1e-9) return q_b;
-
-  auto k = t_ac / t_ab;
-  k = std::clamp(k, 0.0, 1.0);
-  Eigen::Quaterniond q_c = q_a.slerp(k, q_b).normalized();
-
-  return q_c;
+  // 队列完全空（从未收到反馈）→ 返回单位四元数
+  return Eigen::Quaterniond::Identity();
 }
 
 // ---------------- PID 与发送 ----------------
