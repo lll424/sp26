@@ -66,7 +66,7 @@ serial_baud: 115200
 # 简易云台没有裁判系统弹速帧，但弹道解算必须要弹速，否则永远不出瞄准角。
 # ⚠️ 必须按真车实测弹速改这个值（常见 15/18/25/30 m/s）。
 # 若反馈帧带了 speed 字段会覆盖它。
-default_bullet_speed: 15.0
+default_bullet_speed: 25.0
 
 # PID 参数（参考 new_detect_test 的 SerialPidConfig 默认）
 pid_yaw_kp: 0.42
@@ -97,7 +97,7 @@ single_armor_test: true
 
 #####-----aimer参数-----#####
 yaw_offset: -1.0
-pitch_offset: -1.0
+pitch_offset: 0.0
 # 枪口相对相机光心的竖直偏移（米），枪口比相机高为正。
 # 彻底解法：弹道解算从枪口出发，解决"枪口比相机高导致实弹偏高"。
 # ⚠️ 按实际安装量测后填（枪口比相机高 5cm → 0.05）。
