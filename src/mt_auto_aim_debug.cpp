@@ -208,6 +208,12 @@ int main(int argc, char * argv[])
 
       // 实际预测步长，用于核对 Q 的标定条件（Q 与 dt 强耦合）
       if (target.ekf().data.count("dt")) data["dt"] = target.ekf().data.at("dt");
+      // 自适应估计器状态（供 ekf_monitor.py 观测）
+      if (target.ekf().data.count("q_scale")) {
+        data["q_scale"] = target.ekf().data.at("q_scale");
+        data["r_scale"] = target.ekf().data.at("r_scale");
+        data["nis_ema"] = target.ekf().data.at("nis_ema");
+      }
     }
 
     // 云台响应情况

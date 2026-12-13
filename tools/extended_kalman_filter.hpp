@@ -38,14 +38,39 @@ public:
     std::function<Eigen::VectorXd(const Eigen::VectorXd &, const Eigen::VectorXd &)> z_subtract =
       [](const Eigen::VectorXd & a, const Eigen::VectorXd & b) { return a - b; });
 
+  // 自适应噪声配置（默认关闭，保持 auto_buff 等其他调用方行为不变）
+  struct AdaptiveConfig
+  {
+    bool enable_adaptive_q = false;  // 基于 NIS 平滑值动态缩放过程噪声 Q
+    bool enable_robust_r = false;    // 基于单帧马氏距离（Huber-like）膨胀异常观测噪声 R
+    double q_scale_min = 0.25;       // 稳态时 Q 缩放下限（降抖）
+    double q_scale_max = 4.0;        // 机动时 Q 缩放上限（抗滞后）
+    double q_scale_init = 1.0;       // 初始 Q 缩放因子
+    double ema_alpha_up = 0.45;      // 机动触发时 NIS EMA 上升速率（快响应）
+    double ema_alpha_down = 0.10;    // 恢复稳态时 NIS EMA 下降速率（防震荡）
+    double nis_norm_low = 0.8;       // 归一化 NIS <= 此值视为稳态
+    double nis_norm_high = 2.5;      // 归一化 NIS >= 此值达到最大 Q 缩放
+    double r_gate_scale = 2.0;       // 触发 R 膨胀的门限倍率（相对于 chi2_95）
+    double r_scale_max = 25.0;       // 单帧 R 膨胀上限
+  };
+
+  void set_adaptive_config(const AdaptiveConfig & cfg);
+  double q_scale() const { return q_scale_; }
+  void set_suppress_robust_r_once(bool suppress) { suppress_robust_r_once_ = suppress; }
+
   std::map<std::string, double> data;  //卡方检验数据
   std::deque<int> recent_nis_failures{0};
   size_t window_size = 100;
-  double last_nis;
+  double last_nis = 0.0;
 
 private:
   Eigen::MatrixXd I;
   std::function<Eigen::VectorXd(const Eigen::VectorXd &, const Eigen::VectorXd &)> x_add;
+
+  AdaptiveConfig adaptive_cfg_;
+  double q_scale_ = 1.0;
+  double nis_ema_ = 1.0;
+  bool suppress_robust_r_once_ = false;
 
   int nees_count_ = 0;
   int nis_count_ = 0;
