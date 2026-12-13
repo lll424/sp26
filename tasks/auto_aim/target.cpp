@@ -74,6 +74,11 @@ void Target::predict(std::chrono::steady_clock::time_point t)
 
 void Target::predict(double dt)
 {
+  if (dt <= 0.0) {
+    ekf_.data["dt"] = dt;
+    return;
+  }
+
   // 状态转移矩阵
   // clang-format off
   Eigen::MatrixXd F{
@@ -91,39 +96,37 @@ void Target::predict(double dt)
   };
   // clang-format on
 
-  // Piecewise White Noise Model
-  // https://github.com/rlabbe/Kalman-and-Bayesian-Filters-in-Python/blob/master/07-Kalman-Filter-Math.ipynb
-  double v1, v2;
+  // Continuous White Noise Acceleration (CWNA) 模型：
+  // 单位时间累积速度方差 = q（与帧率 dt 无关），避免换相机/帧率波动导致滤波器性能漂移。
+  // 同时将竖直轴 q_z 从水平轴 q_xy 拆出：地面机器人水平机动强，但竖直方向几乎不加速，
+  // 独立收紧 q_z 可从源头抑制 vz 噪声尖峰。
+  double q_xy, q_z, q_w;
   if (name == ArmorName::outpost) {
-    v1 = 10;   // 前哨站加速度方差
-    v2 = 0.1;  // 前哨站角加速度方差
+    q_xy = 0.2;   // 前哨站水平静止，仅留少量漂移余量
+    q_z = 0.05;   // 前哨站竖直静止
+    q_w = 0.02;   // 前哨站近似匀速旋转
   } else {
-    v1 = 100;  // 加速度方差
-    // 2026-11-18: 400 -> 100
-    // 依据：静止实测 w 的 sigma = 0.308 rad/s（p2p 2.23），导致瞄准点前视
-    // 0.25s 后横向抖 r*dt*sigma_w ≈ 0.18*0.25*0.31 = 1.4cm（约 12px @1.9m）。
-    // 角度观测噪声约 0.05rad，在 dt=11ms 内等效角速度高达 ~6rad/s，
-    // v2=400 会让滤波器去追这个逐帧差分噪声。v2 按方差比 4x 降到 100，
-    // 预期 sigma_w 减半到 ~0.15。若旋转测试跟不上真实转速再回调。
-    v2 = 100;  // 角加速度方差
+    q_xy = 8.0;   // 水平加速度谱密度 (m²/s³)，0.3s 内可跟上 ~3 m/s 急变向
+    q_z = 1.0;    // 竖直加速度谱密度 (m²/s³)，比水平小 8 倍，兼顾上下坡与抑抖
+    q_w = 3.0;    // 角加速度谱密度 (rad²/s³)，兼顾静止平滑与旋转启停响应
   }
-  auto a = dt * dt * dt * dt / 4;
-  auto b = dt * dt * dt / 2;
-  auto c = dt * dt;
-  // 预测过程噪声偏差的方差
+  const double a = dt * dt * dt / 3.0;
+  const double b = dt * dt / 2.0;
+  const double c = dt;
+  // 预测过程噪声协方差
   // clang-format off
   Eigen::MatrixXd Q{
-    {a * v1, b * v1,      0,      0,      0,      0,      0,      0, 0, 0, 0},
-    {b * v1, c * v1,      0,      0,      0,      0,      0,      0, 0, 0, 0},
-    {     0,      0, a * v1, b * v1,      0,      0,      0,      0, 0, 0, 0},
-    {     0,      0, b * v1, c * v1,      0,      0,      0,      0, 0, 0, 0},
-    {     0,      0,      0,      0, a * v1, b * v1,      0,      0, 0, 0, 0},
-    {     0,      0,      0,      0, b * v1, c * v1,      0,      0, 0, 0, 0},
-    {     0,      0,      0,      0,      0,      0, a * v2, b * v2, 0, 0, 0},
-    {     0,      0,      0,      0,      0,      0, b * v2, c * v2, 0, 0, 0},
-    {     0,      0,      0,      0,      0,      0,      0,      0, 0, 0, 0},
-    {     0,      0,      0,      0,      0,      0,      0,      0, 0, 0, 0},
-    {     0,      0,      0,      0,      0,      0,      0,      0, 0, 0, 0}
+    {a * q_xy, b * q_xy,        0,        0,       0,       0,       0,       0, 0, 0, 0},
+    {b * q_xy, c * q_xy,        0,        0,       0,       0,       0,       0, 0, 0, 0},
+    {       0,        0, a * q_xy, b * q_xy,       0,       0,       0,       0, 0, 0, 0},
+    {       0,        0, b * q_xy, c * q_xy,       0,       0,       0,       0, 0, 0, 0},
+    {       0,        0,        0,        0, a * q_z, b * q_z,       0,       0, 0, 0, 0},
+    {       0,        0,        0,        0, b * q_z, c * q_z,       0,       0, 0, 0, 0},
+    {       0,        0,        0,        0,       0,       0, a * q_w, b * q_w, 0, 0, 0},
+    {       0,        0,        0,        0,       0,       0, b * q_w, c * q_w, 0, 0, 0},
+    {       0,        0,        0,        0,       0,       0,       0,       0, 0, 0, 0},
+    {       0,        0,        0,        0,       0,       0,       0,       0, 0, 0, 0},
+    {       0,        0,        0,        0,       0,       0,       0,       0, 0, 0, 0}
   };
   // clang-format on
 
@@ -140,13 +143,10 @@ void Target::predict(double dt)
 
   ekf_.predict(F, Q, f);
 
-  // 暴露实际预测步长，用于核对 Q 的标定条件
-  // Q 是 Piecewise White Noise 模型：Q_ww = dt²·v2，每秒累积方差 = dt·v2，
-  // 因此同一组 v1/v2 在不同帧率下的表现完全不同，标定 Q 时必须知道 dt
   ekf_.data["dt"] = dt;
 }
 
-void Target::update(const Armor & armor)
+bool Target::update(const Armor & armor)
 {
   // 装甲板匹配
   int id = 0;  // 必须初始化：下面的循环在极端情况下可能一次都不赋值
@@ -181,6 +181,23 @@ void Target::update(const Armor & armor)
     }
   }
 
+  // 关联门限：拦截明显离谱的误检或同编号他车，避免单帧把 EKF 速度拽飞
+  if (update_count_ > 0) {
+    const auto & matched_xyza = xyza_list[id];
+    const Eigen::Vector3d matched_ypd = tools::xyz2ypd(matched_xyza.head<3>());
+    const double yaw_err = std::abs(tools::limit_rad(armor.ypd_in_world[0] - matched_ypd[0]));
+    const double pitch_err = std::abs(tools::limit_rad(armor.ypd_in_world[1] - matched_ypd[1]));
+    const double pos_err = (armor.xyz_in_world - matched_xyza.head<3>()).norm();
+    if (yaw_err > 0.35 || pitch_err > 0.35 || pos_err > 1.2) {
+      tools::logger()->debug(
+        "[Target] Reject outlier armor: yaw_err={:.3f}, pitch_err={:.3f}, pos_err={:.3f}",
+        yaw_err, pitch_err, pos_err);
+      return false;
+    }
+  }
+
+  if (!update_ypda(armor, id)) return false;
+
   if (id != 0) jumped = true;
 
   if (id != last_id) {
@@ -194,29 +211,26 @@ void Target::update(const Armor & armor)
   last_id = id;
   update_count_++;
 
-  update_ypda(armor, id);
+  return true;
 }
 
-void Target::update_ypda(const Armor & armor, int id)
+bool Target::update_ypda(const Armor & armor, int id)
 {
   //观测jacobi
   Eigen::MatrixXd H = h_jacobian(ekf_.x, id);
 
-  // R 由 2026-11-17 静止实测标定（目标 2.06m、正对、30s/10s 两次一致）
-  // 实测噪声 σ：yaw 1.9e-4 rad(0.32px)、pitch 3.2e-4 rad、dist 1.1e-2 m、angle 5.2e-2 rad
-  // 取 R = k·σ²，k≈5~10，留出标定残差 / 3D 模型误差的余量（系统偏差不会被平均掉）
-  //   3e-6   → σ=1.7e-3 rad ≈ 3.1px（yaw，2026-11-19 由 1e-6 放宽）
-  //   1e-6   → σ=1.0e-3 rad ≈ 1.8px（pitch）
-  //   1e-3   → σ=3.2e-2 m
-  //   6e-3   → σ=7.7e-2 rad ≈ 4.4°（装甲板转角，平面 PnP 本身很弱）
-  // 旧值（换相机前）：{4e-3, 4e-3, log(|delta_angle|+1)+1, log(dist+1)/200+9e-2}
-  // 旧值等效 σ_yaw=3.6°、σ_dist≈1m，观测基本不参与滤波，换了高焦距相机后必须收紧
-  //
-  // 2026-11-19 R_dig[0] 1e-6 → 3e-6 的依据：
-  //   摆动测试 residual_yaw 实测 σ=0.00175 rad，是原设定 σ=1.0e-3 的 1.75 倍。
-  //   R 偏紧会让滤波器把 yaw 观测当"真值"，nis 冲高（实测均值 7.8 / 峰值 361）。
-  //   σ 放 1.75 倍即 R 放 1.75²≈3 倍。只动 yaw，pitch 实测 σ=0.00057 仍然贴合 1e-3，不动。
-  Eigen::VectorXd R_dig{{3e-6, 1e-6, 1e-3, 6e-3}};
+  // 随距离与装甲板倾角自适应的观测噪声方差 R：
+  //   - yaw/pitch：兼顾近距像素精度与动态云台 IMU/时间同步误差（σ=0.01 rad ≈ 0.57°）
+  //   - dist：单目 PnP 测距误差 σ_d ∝ d² / cos(δ)，2m 正对 σ≈0.047m，4m σ≈0.15~0.20m，6m σ≈0.3~0.4m
+  //   - angle：平面 PnP 转角噪声随距离与倾角增大，2m 正对 σ≈0.08rad(4.6°)，5m 斜视 σ≈0.18rad(10°)
+  const Eigen::VectorXd & ypd = armor.ypd_in_world;
+  const Eigen::VectorXd & ypr = armor.ypr_in_world;
+  const double dist = std::max(ypd[2], 0.5);
+  const double delta_angle = std::abs(tools::limit_rad(ypr[0] - ypd[0]));
+  const double cos_delta = std::max(std::cos(delta_angle), 0.3);
+  const double sigma_dist = 0.008 * dist * dist / cos_delta + 0.015;
+  const double sigma_angle = 0.05 + 0.015 * dist + 0.05 * delta_angle;
+  Eigen::VectorXd R_dig{{1e-4, 1e-4, sigma_dist * sigma_dist, sigma_angle * sigma_angle}};
 
   //测量过程噪声偏差的方差
   Eigen::MatrixXd R = R_dig.asDiagonal();
@@ -238,8 +252,6 @@ void Target::update_ypda(const Armor & armor, int id)
     return c;
   };
 
-  const Eigen::VectorXd & ypd = armor.ypd_in_world;
-  const Eigen::VectorXd & ypr = armor.ypr_in_world;
   Eigen::VectorXd z{{ypd[0], ypd[1], ypd[2], ypr[0]}};  //获得观测量
 
   // 记录原始观测，供离线标定 R 使用
@@ -249,7 +261,10 @@ void Target::update_ypda(const Armor & armor, int id)
   ekf_.data["z_dist"] = z[2];
   ekf_.data["z_angle"] = z[3];
 
-  ekf_.update(z, H, R, h, z_subtract);
+  // 稳定跟踪后启用单帧 NIS 门控（χ²(4) 99.995% ≈ 25），拒收极度离群的脏观测
+  const double nis_gate = (update_count_ >= 5) ? 25.0 : 0.0;
+  ekf_.update(z, H, R, h, z_subtract, nis_gate);
+  return !ekf_.last_update_rejected;
 }
 
 Eigen::VectorXd Target::ekf_x() const { return ekf_.x; }
@@ -270,12 +285,17 @@ std::vector<Eigen::Vector4d> Target::armor_xyza_list() const
 
 bool Target::diverged() const
 {
+  auto finite_ok = ekf_.x.allFinite();
   auto r_ok = ekf_.x[8] > 0.05 && ekf_.x[8] < 0.5;
   auto l_ok = ekf_.x[8] + ekf_.x[9] > 0.05 && ekf_.x[8] + ekf_.x[9] < 0.5;
+  auto v_ok = std::hypot(ekf_.x[1], ekf_.x[3]) < 8.0 && std::abs(ekf_.x[5]) < 4.0;
+  auto w_ok = std::abs(ekf_.x[7]) < 25.0;
 
-  if (r_ok && l_ok) return false;
+  if (finite_ok && r_ok && l_ok && v_ok && w_ok) return false;
 
-  tools::logger()->debug("[Target] r={:.3f}, l={:.3f}", ekf_.x[8], ekf_.x[9]);
+  tools::logger()->debug(
+    "[Target] diverged: r={:.3f}, l={:.3f}, v=({:.2f},{:.2f},{:.2f}), w={:.2f}", ekf_.x[8],
+    ekf_.x[9], ekf_.x[1], ekf_.x[3], ekf_.x[5], ekf_.x[7]);
   return true;
 }
 

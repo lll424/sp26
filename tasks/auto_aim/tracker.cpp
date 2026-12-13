@@ -286,7 +286,10 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
     //
     //   σ=10cm 的理由：3σ = ±30cm，覆盖矩形车体的半径差与常见高度差，
     //   同时挡住 1 米级的失控漂移。
-    Eigen::VectorXd P0_dig{{1, 64, 1, 64, 1, 64, 0.4, 100, 1e-4, 1e-2, 1e-2}};
+    // 普通 4 板模式：P0_r = 2e-3（σ≈4.5cm，3σ≈±13.5cm），既挡住原 1.0 时的单板退化塌陷，
+    // 又能让滤波器自适应 0.20~0.35m 不同敌方车体的真实半径；单板联调时继续用 1e-4 锁住。
+    const double r_p0 = single_armor_test_ ? 1e-4 : 2e-3;
+    Eigen::VectorXd P0_dig{{1, 64, 1, 64, 1, 64, 0.4, 100, r_p0, 1e-2, 1e-2}};
     target_ = Target(armor, t, 0.3, single_armor_test_ ? 1 : 4, P0_dig);
     if (single_armor_test_)
       tools::logger()->warn("[Tracker] single_armor_test 开启：按 1 块装甲板建模（仅供联调）");
@@ -309,6 +312,7 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
 
   if (found_count == 0) return false;
 
+  int updated_count = 0;
   for (auto & armor : armors) {
     if (
       armor.name != target_.name || armor.type != target_.armor_type
@@ -318,10 +322,10 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
 
     solver_.solve(armor, target_.armor_xyza_list());
 
-    target_.update(armor);
+    if (target_.update(armor)) updated_count++;
   }
 
-  return true;
+  return updated_count > 0;
 }
 
 }  // namespace auto_aim
