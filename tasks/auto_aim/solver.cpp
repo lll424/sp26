@@ -41,6 +41,11 @@ Solver::Solver(const std::string & config_path) : R_gimbal2world_(Eigen::Matrix3
   Eigen::Matrix<double, 1, 5> distort_coeffs(distort_coeffs_data.data());
   cv::eigen2cv(camera_matrix, camera_matrix_);
   cv::eigen2cv(distort_coeffs, distort_coeffs_);
+
+  // 对已自带相机系 6DoF 位姿的装甲板（如 Pure-M1），默认直接使用其连续 yaw；
+  // 若配置 use_optimize_yaw: true，仍可用离散重投影搜索做对照
+  use_optimize_yaw_for_camera_pose_ =
+    yaml["use_optimize_yaw"] ? yaml["use_optimize_yaw"].as<bool>() : false;
 }
 
 Eigen::Matrix3d Solver::R_gimbal2world() const { return R_gimbal2world_; }
@@ -54,29 +59,38 @@ void Solver::set_R_gimbal2world(const Eigen::Quaterniond & q)
 //solvePnP（获得姿态）
 void Solver::solve_pnp(Armor & armor) const
 {
-  const auto & object_points =
-    (armor.type == ArmorType::big) ? BIG_ARMOR_POINTS : SMALL_ARMOR_POINTS;
-
-  cv::Vec3d rvec, tvec;
-  cv::solvePnP(
-    object_points, armor.points, camera_matrix_, distort_coeffs_, rvec, tvec, false,
-    cv::SOLVEPNP_IPPE);
-
   Eigen::Vector3d xyz_in_camera;
-  cv::cv2eigen(tvec, xyz_in_camera);
+  Eigen::Matrix3d R_armor2camera;
+
+  if (armor.has_camera_pose) {
+    // 前端已直接给出相机系 6DoF 位姿（如 Pure-M1），跳过 4 角点 IPPE solvePnP
+    xyz_in_camera = armor.xyz_in_camera;
+    R_armor2camera = armor.R_armor2camera;
+  } else {
+    const auto & object_points =
+      (armor.type == ArmorType::big) ? BIG_ARMOR_POINTS : SMALL_ARMOR_POINTS;
+
+    cv::Vec3d rvec, tvec;
+    cv::solvePnP(
+      object_points, armor.points, camera_matrix_, distort_coeffs_, rvec, tvec, false,
+      cv::SOLVEPNP_IPPE);
+
+    cv::cv2eigen(tvec, xyz_in_camera);
+    cv::Mat rmat;
+    cv::Rodrigues(rvec, rmat);
+    cv::cv2eigen(rmat, R_armor2camera);
+  }
+
   armor.xyz_in_gimbal = R_camera2gimbal_ * xyz_in_camera + t_camera2gimbal_;
   armor.xyz_in_world = R_gimbal2world_ * armor.xyz_in_gimbal;
 
-  cv::Mat rmat;
-  cv::Rodrigues(rvec, rmat);
-  Eigen::Matrix3d R_armor2camera;
-  cv::cv2eigen(rmat, R_armor2camera);
   Eigen::Matrix3d R_armor2gimbal = R_camera2gimbal_ * R_armor2camera;
   Eigen::Matrix3d R_armor2world = R_gimbal2world_ * R_armor2gimbal;
   armor.ypr_in_gimbal = tools::eulers(R_armor2gimbal, 2, 1, 0);
   armor.ypr_in_world = tools::eulers(R_armor2world, 2, 1, 0);
 
   armor.ypd_in_world = tools::xyz2ypd(armor.xyz_in_world);
+  armor.yaw_raw = armor.ypr_in_world[0];
 }
 
 void Solver::solve(Armor & armor, std::optional<double> yaw_prior) const
@@ -89,6 +103,8 @@ void Solver::solve(Armor & armor, std::optional<double> yaw_prior) const
                      armor.name == ArmorName::five);
   if (is_balance) return;
 
+  if (armor.has_camera_pose && !use_optimize_yaw_for_camera_pose_) return;
+
   optimize_yaw(armor, yaw_prior);
 }
 
@@ -100,6 +116,8 @@ void Solver::solve(Armor & armor, const std::vector<Eigen::Vector4d> & predicted
                     (armor.name == ArmorName::three || armor.name == ArmorName::four ||
                      armor.name == ArmorName::five);
   if (is_balance) return;
+
+  if (armor.has_camera_pose && !use_optimize_yaw_for_camera_pose_) return;
 
   // 按预测装甲板与当前 PnP 位置的方位匹配，为当前板挑选对应的 yaw 先验，
   // 避免同帧多块装甲板或调试重复调用时互相污染。

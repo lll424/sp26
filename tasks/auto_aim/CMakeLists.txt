@@ -20,6 +20,9 @@ add_library(auto_aim OBJECT
     yolos/yolov5.cpp
     yolos/yolov8.cpp
     yolos/yolo11.cpp
+    yolos/pure_m1.cpp
+    pure_m1/yolo_detector.cpp
+    pure_m1/sparse_edge_pose.cpp
     multithread/commandgener.cpp
     multithread/mt_detector.cpp
     planner/planner.cpp

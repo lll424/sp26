@@ -12,6 +12,12 @@ MultiThreadDetector::MultiThreadDetector(const std::string & config_path, bool d
 {
   auto yaml = YAML::LoadFile(config_path);
   auto yolo_name = yaml["yolo_name"].as<std::string>();
+  use_custom_yolo_ = (yolo_name == "pure_m1");
+  if (use_custom_yolo_) {
+    tools::logger()->info("[MultiThreadDetector] initialized in custom mode ({})!", yolo_name);
+    return;
+  }
+
   auto model_path = yaml[yolo_name + "_model_path"].as<std::string>();
   device_ = yaml["device"].as<std::string>();
 
@@ -42,6 +48,11 @@ MultiThreadDetector::MultiThreadDetector(const std::string & config_path, bool d
 
 void MultiThreadDetector::push(cv::Mat img, std::chrono::steady_clock::time_point t)
 {
+  if (use_custom_yolo_) {
+    raw_queue_.push({img.clone(), t});
+    return;
+  }
+
   auto x_scale = static_cast<double>(640) / img.rows;
   auto y_scale = static_cast<double>(640) / img.cols;
   auto scale = std::min(x_scale, y_scale);
@@ -64,6 +75,12 @@ void MultiThreadDetector::push(cv::Mat img, std::chrono::steady_clock::time_poin
 
 std::tuple<std::list<Armor>, std::chrono::steady_clock::time_point> MultiThreadDetector::pop()
 {
+  if (use_custom_yolo_) {
+    auto [img, t] = raw_queue_.pop();
+    auto armors = yolo_.detect(img, 0);
+    return {std::move(armors), t};
+  }
+
   auto [img, t, infer_request] = queue_.pop();
   infer_request.wait();
 
@@ -82,6 +99,12 @@ std::tuple<std::list<Armor>, std::chrono::steady_clock::time_point> MultiThreadD
 std::tuple<cv::Mat, std::list<Armor>, std::chrono::steady_clock::time_point>
 MultiThreadDetector::debug_pop()
 {
+  if (use_custom_yolo_) {
+    auto [img, t] = raw_queue_.pop();
+    auto armors = yolo_.detect(img, 0);
+    return {img, std::move(armors), t};
+  }
+
   auto [img, t, infer_request] = queue_.pop();
   infer_request.wait();
 

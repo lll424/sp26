@@ -104,6 +104,11 @@ struct Armor
   Eigen::Vector3d ypr_in_world;   // 单位：rad
   Eigen::Vector3d ypd_in_world;   // 球坐标系
 
+  // 检测前端已直接给出相机系 6DoF 位姿（如 Pure-M1）时置 true，Solver 跳过 4 角点 IPPE PnP
+  bool has_camera_pose = false;
+  Eigen::Vector3d xyz_in_camera = Eigen::Vector3d::Zero();
+  Eigen::Matrix3d R_armor2camera = Eigen::Matrix3d::Identity();
+
   double yaw_raw;  // rad
 
   Armor(const Lightbar & left, const Lightbar & right);
