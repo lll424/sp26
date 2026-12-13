@@ -52,7 +52,7 @@ void Solver::set_R_gimbal2world(const Eigen::Quaterniond & q)
 }
 
 //solvePnP（获得姿态）
-void Solver::solve(Armor & armor) const
+void Solver::solve_pnp(Armor & armor) const
 {
   const auto & object_points =
     (armor.type == ArmorType::big) ? BIG_ARMOR_POINTS : SMALL_ARMOR_POINTS;
@@ -77,6 +77,11 @@ void Solver::solve(Armor & armor) const
   armor.ypr_in_world = tools::eulers(R_armor2world, 2, 1, 0);
 
   armor.ypd_in_world = tools::xyz2ypd(armor.xyz_in_world);
+}
+
+void Solver::solve(Armor & armor, std::optional<double> yaw_prior) const
+{
+  solve_pnp(armor);
 
   // 平衡不做yaw优化，因为pitch假设不成立
   auto is_balance = (armor.type == ArmorType::big) &&
@@ -84,7 +89,45 @@ void Solver::solve(Armor & armor) const
                      armor.name == ArmorName::five);
   if (is_balance) return;
 
-  optimize_yaw(armor);
+  optimize_yaw(armor, yaw_prior);
+}
+
+void Solver::solve(Armor & armor, const std::vector<Eigen::Vector4d> & predicted_armors) const
+{
+  solve_pnp(armor);
+
+  auto is_balance = (armor.type == ArmorType::big) &&
+                    (armor.name == ArmorName::three || armor.name == ArmorName::four ||
+                     armor.name == ArmorName::five);
+  if (is_balance) return;
+
+  // 按预测装甲板与当前 PnP 位置的方位匹配，为当前板挑选对应的 yaw 先验，
+  // 避免同帧多块装甲板或调试重复调用时互相污染。
+  std::optional<double> yaw_prior;
+  double min_ang_err = 1e10;
+  double matched_dist = 0.0;
+  for (const auto & xyza : predicted_armors) {
+    Eigen::Vector3d ypd_pred = tools::xyz2ypd(xyza.head<3>());
+    // 跳过背向相机的槽位
+    if (std::abs(tools::limit_rad(xyza[3] - ypd_pred[0])) > 105.0 * CV_PI / 180.0) continue;
+
+    double ang_err = std::abs(tools::limit_rad(armor.ypd_in_world[0] - ypd_pred[0])) +
+                     std::abs(tools::limit_rad(armor.ypd_in_world[1] - ypd_pred[1]));
+    if (ang_err < min_ang_err) {
+      min_ang_err = ang_err;
+      matched_dist = ypd_pred[2];
+      yaw_prior = xyza[3];
+    }
+  }
+
+  // 若观测与任何预测槽位偏差过大（如误检或新目标），放弃先验退回纯全局搜索
+  if (
+    yaw_prior.has_value() &&
+    (min_ang_err > 0.25 || std::abs(armor.ypd_in_world[2] - matched_dist) > 1.5)) {
+    yaw_prior.reset();
+  }
+
+  optimize_yaw(armor, yaw_prior);
 }
 
 std::vector<cv::Point2f> Solver::reproject_armor(
@@ -193,7 +236,7 @@ double Solver::oupost_reprojection_error(Armor armor, const double & pitch)
   return error;
 }
 
-void Solver::optimize_yaw(Armor & armor) const
+void Solver::optimize_yaw(Armor & armor, std::optional<double> yaw_prior) const
 {
   Eigen::Vector3d gimbal_ypr = tools::eulers(R_gimbal2world_, 2, 1, 0);
 
@@ -207,10 +250,10 @@ void Solver::optimize_yaw(Armor & armor) const
   // 把 EKF 的 a、w 反复拽动，nis 均值从 1.2 涨到 7.8。
   //
   // 治法是：
-  //   全局粗搜（1° 步长）拿到误差最小的解 → 如果它相对上一帧跳变超过 3°，
-  //   再到"上一帧 yaw 附近 ±8°"做一次细搜。只有当全局解比连续解明显更好
-  //   （省 HYSTERESIS_PX 以上）时才接受换支，否则留在连续分支上。
-  //   这就是迟滞：临界点上不会逐帧来回跳。
+  //   全局粗搜（1° 步长）拿到误差最小的解 → 如果有该板对应的先验 yaw_prior
+  //   且跳变超过 3°，再到"yaw_prior 附近 ±8°"做一次细搜。只有当全局解比
+  //   连续解明显更好（省 HYSTERESIS_PX 以上）时才接受换支，否则留在连续分支上。
+  //   这就是迟滞：临界点上不会逐帧来回跳，同时 Solver 保持无状态不串台。
   // ---------------------------------------------------------------------------
 
   constexpr double HYSTERESIS_PX = 1.5;  // 新解必须省这么多像素才允许换支
@@ -230,32 +273,29 @@ void Solver::optimize_yaw(Armor & armor) const
   }
   min_error /= 4.0;  // 4 个角点求和 → 换成平均误差
 
-  // 迟滞：若上一帧有可靠 yaw，且新解优势不足，则优先保住上一帧分支附近的解。
-  // last_yaw 是 Solver 自己缓存的（不用 armor 字段，避免观测阶段反复写）。
-  if (has_last_yaw_) {
-    auto jump = std::abs(tools::limit_rad(best_yaw - last_yaw_));
-    // 在上一帧 yaw 附近 ±8° 内再搜一遍，拿"连续解"的误差
-    auto near_min_error = 1e10;
-    auto near_yaw = last_yaw_;
-    constexpr double NEAR_RANGE = 8;  // degree
-    for (int i = -NEAR_RANGE; i <= NEAR_RANGE; i++) {
-      double yaw = tools::limit_rad(last_yaw_ + i * CV_PI / 180.0);
-      auto error = armor_reprojection_error(armor, yaw, i * CV_PI / 180.0);
-      if (error < near_min_error) {
-        near_min_error = error;
-        near_yaw = yaw;
+  // 迟滞：若调用方提供了该板对应的先验 yaw，且全局解相对先验跳变 > 3° 但优势不足，
+  // 则优先保住先验附近的连续分支解。
+  if (yaw_prior.has_value()) {
+    const double prior = *yaw_prior;
+    auto jump = std::abs(tools::limit_rad(best_yaw - prior));
+    if (jump > 3.0 * CV_PI / 180.0) {
+      auto near_min_error = 1e10;
+      auto near_yaw = prior;
+      constexpr int NEAR_RANGE = 8;  // degree
+      for (int i = -NEAR_RANGE; i <= NEAR_RANGE; i++) {
+        double yaw = tools::limit_rad(prior + i * CV_PI / 180.0);
+        auto error = armor_reprojection_error(armor, yaw, tools::limit_rad(yaw - gimbal_ypr[0]));
+        if (error < near_min_error) {
+          near_min_error = error;
+          near_yaw = yaw;
+        }
+      }
+      near_min_error /= 4.0;
+      if (min_error + HYSTERESIS_PX > near_min_error) {
+        best_yaw = near_yaw;
       }
     }
-    near_min_error /= 4.0;
-    // 新解要"平均每点好出 HYS 像素"才允许切换；否则留在连续分支
-    // 但对小角度跳变（<3°）不加惩罚，正常跟踪时本来就该动
-    if (jump > 3.0 * CV_PI / 180.0 && min_error + HYSTERESIS_PX > near_min_error) {
-      best_yaw = near_yaw;
-    }
   }
-
-  last_yaw_ = best_yaw;
-  has_last_yaw_ = true;
 
   armor.yaw_raw = armor.ypr_in_world[0];
   armor.ypr_in_world[0] = best_yaw;

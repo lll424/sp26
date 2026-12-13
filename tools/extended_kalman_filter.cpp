@@ -1,5 +1,6 @@
 #include "extended_kalman_filter.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <numeric>
 
@@ -61,35 +62,57 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
 {
   Eigen::VectorXd x_prior = x;
   Eigen::MatrixXd S_prior = H * P * H.transpose() + R;  // 先验创新协方差
-  Eigen::MatrixXd K = P * H.transpose() * S_prior.inverse();
+  Eigen::LDLT<Eigen::MatrixXd> S_ldlt(S_prior);
+  Eigen::MatrixXd K = S_ldlt.solve(H * P).transpose();
   Eigen::VectorXd residual_prior = z_subtract(z, h(x_prior));  // 先验残差，卡方检验唯一正确的输入
+  Eigen::VectorXd dx = K * residual_prior;
 
   // Stable Compution of the Posterior Covariance
   // https://github.com/rlabbe/Kalman-and-Bayesian-Filters-in-Python/blob/master/07-Kalman-Filter-Math.ipynb
   P = (I - K * H) * P * (I - K * H).transpose() + K * R * K.transpose();
 
-  x = x_add(x_prior, K * residual_prior);
+  x = x_add(x_prior, dx);
 
   /// 卡方检验
   // 必须用先验残差与先验创新协方差：若用后验量，残差已被卡尔曼增益吸收，
   // nis 会系统性趋近 0（实测恒为 0.00），一致性检验彻底失效
-  Eigen::VectorXd residual = residual_prior;
-  Eigen::MatrixXd S = S_prior;
-  double nis = residual.transpose() * S.inverse() * residual;
-  double nees = (x - x_prior).transpose() * P.inverse() * (x - x_prior);
+  double nis = residual_prior.dot(S_ldlt.solve(residual_prior));
+
+  // 状态更新量直接取 dx = K * residual_prior（避免角度跨 ±π 时 x - x_prior 跳变 2π）；
+  // 对对称半正定矩阵 P 用特征分解做广义逆，避免前哨站/基地等零方差冻结维度导致 P.inverse() 出 NaN。
+  double nees = 0.0;
+  int eff_dof = 0;
+  Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(P);
+  if (es.info() == Eigen::Success) {
+    const auto & evals = es.eigenvalues();
+    const auto & evecs = es.eigenvectors();
+    const double max_eval = evals.size() > 0 ? evals.maxCoeff() : 0.0;
+    const double tol = std::max(1e-12, max_eval * 1e-9);
+    const Eigen::VectorXd proj = evecs.transpose() * dx;
+    for (Eigen::Index i = 0; i < evals.size(); ++i) {
+      if (evals[i] > tol) {
+        nees += (proj[i] * proj[i]) / evals[i];
+        eff_dof++;
+      }
+    }
+  }
 
   // 卡方检验阈值：取 95% 置信水平，自由度由维度自动确定
   // 原值 0.711 是 χ²(4) 的 5% 分位（查表时把下分位当成了上分位），
   // 会导致 95% 的正常帧都被判为失败，监控数据没有意义
   const double nis_threshold = chi2_95(static_cast<int>(z.rows()));
-  const double nees_threshold = chi2_95(static_cast<int>(x.rows()));
+  const double nees_threshold = eff_dof > 0 ? chi2_95(eff_dof) : 0.0;
 
-  if (nis > nis_threshold) nis_count_++, data["nis_fail"] = 1;
-  if (nees > nees_threshold) nees_count_++, data["nees_fail"] = 1;
+  const bool nis_failed = nis > nis_threshold;
+  const bool nees_failed = eff_dof > 0 && nees > nees_threshold;
+  if (nis_failed) nis_count_++;
+  if (nees_failed) nees_count_++;
+  data["nis_fail"] = nis_failed ? 1.0 : 0.0;
+  data["nees_fail"] = nees_failed ? 1.0 : 0.0;
   total_count_++;
   last_nis = nis;
 
-  recent_nis_failures.push_back(nis > nis_threshold ? 1 : 0);
+  recent_nis_failures.push_back(nis_failed ? 1 : 0);
 
   if (recent_nis_failures.size() > window_size) {
     recent_nis_failures.pop_front();
@@ -98,10 +121,10 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   int recent_failures = std::accumulate(recent_nis_failures.begin(), recent_nis_failures.end(), 0);
   double recent_rate = static_cast<double>(recent_failures) / recent_nis_failures.size();
 
-  data["residual_yaw"] = residual[0];
-  data["residual_pitch"] = residual[1];
-  data["residual_distance"] = residual[2];
-  data["residual_angle"] = residual[3];
+  if (residual_prior.size() > 0) data["residual_yaw"] = residual_prior[0];
+  if (residual_prior.size() > 1) data["residual_pitch"] = residual_prior[1];
+  if (residual_prior.size() > 2) data["residual_distance"] = residual_prior[2];
+  if (residual_prior.size() > 3) data["residual_angle"] = residual_prior[3];
   data["nis"] = nis;
   data["nees"] = nees;
   data["recent_nis_failures"] = recent_rate;
