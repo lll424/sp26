@@ -31,6 +31,7 @@ private:
   ov::CompiledModel compiled_model_;
   std::string device_;
   YOLO yolo_;
+  bool use_custom_yolo_ = false;
 
   // 队列容量与"满了丢最旧"策略（2026-12-09 修）：
   // 原容量 16 且 PopWhenFull=false（满了直接丢弃新帧），在 CPU/VM 上推理慢时，
@@ -41,6 +42,10 @@ private:
   tools::ThreadSafeQueue<
     std::tuple<cv::Mat, std::chrono::steady_clock::time_point, ov::InferRequest>, true>
     queue_{2, [] { tools::logger()->debug("[MultiThreadDetector] queue is full!"); }};
+
+  // 非 OpenVINO 检测前端（如 pure_m1）使用的最新帧缓冲队列（同样满则丢最旧）
+  tools::ThreadSafeQueue<std::tuple<cv::Mat, std::chrono::steady_clock::time_point>, true>
+    raw_queue_{2, [] { tools::logger()->debug("[MultiThreadDetector] raw_queue is full!"); }};
 };
 
 }  // namespace multithread

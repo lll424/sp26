@@ -2,11 +2,31 @@
 enemy_color: "red"
 
 #####-----神经网络参数-----#####
-yolo_name: yolov5
+# 可选: "pure_m1"（无灯条数字检测+64点稀疏边缘6DoF位姿） | "yolov5" | "yolov8" | "yolo11"
+yolo_name: pure_m1
 classify_model: assets/tiny_resnet.onnx
 yolo11_model_path: assets/yolo11.xml
 yolov8_model_path: assets/yolov8.xml
 yolov5_model_path: assets/yolov5.xml
+# Pure-M1（来自 new_detect_test）参数
+pure_m1_model_path: "assets/ifl_net_v2_448x336.onnx"
+pure_m1_templates_path: "assets/templates.csv"
+pure_m1_det_w: 448
+pure_m1_det_h: 336
+pure_m1_conf: 0.45
+pure_m1_nms: 0.45
+pure_m1_use_gray: true
+pure_m1_use_undistort: true
+pure_m1_gate_enable: true
+pure_m1_min_edge_frac: 0.22
+pure_m1_max_edge_med_px: 2.50
+pure_m1_track: false
+pure_m1_redetect_every: 15
+pure_m1_one_as_big: true
+# 新装甲板无灯条，默认 force_enemy（全部按敌方处理）；后期有灯条颜色区分可改为 "auto"
+pure_m1_color_mode: "force_enemy"
+pure_m1_fallback_to_enemy_color: true
+use_optimize_yaw: false  # false=直接使用 Pure-M1 连续 6DoF yaw；true=开启离散重投影搜索对照
 device: CPU # 虚拟机中必须使用 CPU，不能使用 GPU
 # 注意：这个值同时控制两条检测通道，改一处即可：
 #   - YOLO 通道（yolos/yolov5.cpp:198）过滤的是检测框 score
@@ -23,10 +43,8 @@ use_traditional: true
 
 #####-----迈德威视工业相机参数-----#####
 camera_name: "mindvision"
-# 2.0ms 是 2026-11-17/18 标定 R_dig 时使用的曝光，不要随意改动，
-# 否则已标定的 R 与噪声水平失配（σ ∝ 1/√t_exp）。
-# 真机 sentry.yaml 用 0.8ms，上车后需按 σ² 比例放大 R 再复核 nis。
-exposure_ms: 2.0
+# 曝光时间：原灯条方案用 2.0ms；无灯条数字检测（pure_m1）建议 5~8ms，按室内光照亮度微调
+exposure_ms: 8.0
 gamma: 0.5
 vid_pid: "f622:d13a"
 

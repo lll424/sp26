@@ -38,6 +38,7 @@ private:
   Eigen::Matrix3d R_camera2gimbal_;
   Eigen::Vector3d t_camera2gimbal_;
   Eigen::Matrix3d R_gimbal2world_;
+  bool use_optimize_yaw_for_camera_pose_ = false;
 
   void solve_pnp(Armor & armor) const;
 
