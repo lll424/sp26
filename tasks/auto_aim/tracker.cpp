@@ -316,7 +316,7 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
     )
       continue;
 
-    solver_.solve(armor);
+    solver_.solve(armor, target_.armor_xyza_list());
 
     target_.update(armor);
   }
