@@ -58,13 +58,52 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
 Eigen::VectorXd ExtendedKalmanFilter::update(
   const Eigen::VectorXd & z, const Eigen::MatrixXd & H, const Eigen::MatrixXd & R,
   std::function<Eigen::VectorXd(const Eigen::VectorXd &)> h,
-  std::function<Eigen::VectorXd(const Eigen::VectorXd &, const Eigen::VectorXd &)> z_subtract)
+  std::function<Eigen::VectorXd(const Eigen::VectorXd &, const Eigen::VectorXd &)> z_subtract,
+  double nis_gate)
 {
   Eigen::VectorXd x_prior = x;
   Eigen::MatrixXd S_prior = H * P * H.transpose() + R;  // 先验创新协方差
   Eigen::LDLT<Eigen::MatrixXd> S_ldlt(S_prior);
-  Eigen::MatrixXd K = S_ldlt.solve(H * P).transpose();
   Eigen::VectorXd residual_prior = z_subtract(z, h(x_prior));  // 先验残差，卡方检验唯一正确的输入
+
+  /// 卡方检验（先算先验 NIS，再决定是否门控拒收）
+  // 必须用先验残差与先验创新协方差：若用后验量，残差已被卡尔曼增益吸收，
+  // nis 会系统性趋近 0（实测恒为 0.00），一致性检验彻底失效
+  double nis = residual_prior.dot(S_ldlt.solve(residual_prior));
+
+  // 卡方检验阈值：取 95% 置信水平，自由度由维度自动确定
+  const double nis_threshold = chi2_95(static_cast<int>(z.rows()));
+  const bool nis_failed = !std::isfinite(nis) || nis > nis_threshold;
+  if (nis_failed) nis_count_++;
+  data["nis_fail"] = nis_failed ? 1.0 : 0.0;
+  total_count_++;
+  last_nis = nis;
+
+  recent_nis_failures.push_back(nis_failed ? 1 : 0);
+  if (recent_nis_failures.size() > window_size) {
+    recent_nis_failures.pop_front();
+  }
+
+  int recent_failures = std::accumulate(recent_nis_failures.begin(), recent_nis_failures.end(), 0);
+  double recent_rate = static_cast<double>(recent_failures) / recent_nis_failures.size();
+
+  if (residual_prior.size() > 0) data["residual_yaw"] = residual_prior[0];
+  if (residual_prior.size() > 1) data["residual_pitch"] = residual_prior[1];
+  if (residual_prior.size() > 2) data["residual_distance"] = residual_prior[2];
+  if (residual_prior.size() > 3) data["residual_angle"] = residual_prior[3];
+  data["nis"] = nis;
+  data["recent_nis_failures"] = recent_rate;
+
+  // 单帧 NIS 异常值门控：极度离群的观测不更新状态与协方差，防止把速度拽飞
+  if (nis_gate > 0.0 && (!std::isfinite(nis) || nis > nis_gate)) {
+    last_update_rejected = true;
+    data["nees"] = 0.0;
+    data["nees_fail"] = 0.0;
+    return x;
+  }
+  last_update_rejected = false;
+
+  Eigen::MatrixXd K = S_ldlt.solve(H * P).transpose();
   Eigen::VectorXd dx = K * residual_prior;
 
   // Stable Compution of the Posterior Covariance
@@ -72,11 +111,6 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   P = (I - K * H) * P * (I - K * H).transpose() + K * R * K.transpose();
 
   x = x_add(x_prior, dx);
-
-  /// 卡方检验
-  // 必须用先验残差与先验创新协方差：若用后验量，残差已被卡尔曼增益吸收，
-  // nis 会系统性趋近 0（实测恒为 0.00），一致性检验彻底失效
-  double nis = residual_prior.dot(S_ldlt.solve(residual_prior));
 
   // 状态更新量直接取 dx = K * residual_prior（避免角度跨 ±π 时 x - x_prior 跳变 2π）；
   // 对对称半正定矩阵 P 用特征分解做广义逆，避免前哨站/基地等零方差冻结维度导致 P.inverse() 出 NaN。
@@ -97,37 +131,11 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
     }
   }
 
-  // 卡方检验阈值：取 95% 置信水平，自由度由维度自动确定
-  // 原值 0.711 是 χ²(4) 的 5% 分位（查表时把下分位当成了上分位），
-  // 会导致 95% 的正常帧都被判为失败，监控数据没有意义
-  const double nis_threshold = chi2_95(static_cast<int>(z.rows()));
   const double nees_threshold = eff_dof > 0 ? chi2_95(eff_dof) : 0.0;
-
-  const bool nis_failed = nis > nis_threshold;
   const bool nees_failed = eff_dof > 0 && nees > nees_threshold;
-  if (nis_failed) nis_count_++;
   if (nees_failed) nees_count_++;
-  data["nis_fail"] = nis_failed ? 1.0 : 0.0;
-  data["nees_fail"] = nees_failed ? 1.0 : 0.0;
-  total_count_++;
-  last_nis = nis;
-
-  recent_nis_failures.push_back(nis_failed ? 1 : 0);
-
-  if (recent_nis_failures.size() > window_size) {
-    recent_nis_failures.pop_front();
-  }
-
-  int recent_failures = std::accumulate(recent_nis_failures.begin(), recent_nis_failures.end(), 0);
-  double recent_rate = static_cast<double>(recent_failures) / recent_nis_failures.size();
-
-  if (residual_prior.size() > 0) data["residual_yaw"] = residual_prior[0];
-  if (residual_prior.size() > 1) data["residual_pitch"] = residual_prior[1];
-  if (residual_prior.size() > 2) data["residual_distance"] = residual_prior[2];
-  if (residual_prior.size() > 3) data["residual_angle"] = residual_prior[3];
-  data["nis"] = nis;
   data["nees"] = nees;
-  data["recent_nis_failures"] = recent_rate;
+  data["nees_fail"] = nees_failed ? 1.0 : 0.0;
 
   return x;
 }

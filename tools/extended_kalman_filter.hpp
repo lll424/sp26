@@ -36,12 +36,14 @@ public:
     const Eigen::VectorXd & z, const Eigen::MatrixXd & H, const Eigen::MatrixXd & R,
     std::function<Eigen::VectorXd(const Eigen::VectorXd &)> h,
     std::function<Eigen::VectorXd(const Eigen::VectorXd &, const Eigen::VectorXd &)> z_subtract =
-      [](const Eigen::VectorXd & a, const Eigen::VectorXd & b) { return a - b; });
+      [](const Eigen::VectorXd & a, const Eigen::VectorXd & b) { return a - b; },
+    double nis_gate = 0.0);
 
   std::map<std::string, double> data;  //卡方检验数据
   std::deque<int> recent_nis_failures{0};
   size_t window_size = 100;
-  double last_nis;
+  double last_nis = 0.0;
+  bool last_update_rejected = false;
 
 private:
   Eigen::MatrixXd I;
