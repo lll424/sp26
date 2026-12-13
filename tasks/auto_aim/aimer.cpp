@@ -38,7 +38,15 @@ io::Command Aimer::aim(
   std::list<Target> targets, std::chrono::steady_clock::time_point timestamp, double bullet_speed,
   bool to_now)
 {
-  if (targets.empty()) return {false, false, 0, 0};
+  if (targets.empty()) {
+    // 丢目标时清空跨帧滤波与限幅记忆，避免重新锁定新目标时继承旧高度/旧角度拖慢跟手
+    has_z_lp_ = false;
+    has_last_aim_time_ = false;
+    was_static_ = false;
+    vz_filtered_ = 0.0;
+    has_last_cmd_ = false;
+    return {false, false, 0, 0};
+  }
   auto target = targets.front();
 
   // 高度锚点：在【任何 predict 之前】给 EKF 状态拍个快照（2026-11-21）
@@ -87,15 +95,13 @@ io::Command Aimer::aim(
   const double dt_f = has_last_aim_time_ ? tools::delta_time(now_tp, last_aim_time_) : 0.0;
   const bool dt_ok = (dt_f > 1e-4 && dt_f < 0.5);  // 间隔异常（重启/卡顿）时跳过
 
-  // 静止时对中心高度做低通（2026-11-21）
-  // EKF 的 z 单帧观测精度约 1.5mm，实测峰峰却有 2.7cm（18 倍），
-  // 是偶发离群值（检测框抖动、tracker predict 里 vz 的残留污染）。
-  // 静止时目标高度物理上就是常数，所以用 0.2s 时间常数把它摊平；
-  // 目标在动时直接跟随 z_anchor，不引入任何滞后。
-  constexpr double Z_TAU = 0.2;  // s，只在静止时使用
+  // 静止时对中心高度做轻量低通，压掉毫米级微抖；
+  // 一旦高度发生真实突变（超过 Z_SNAP=3cm），立刻直通跟随不拖尾。
+  constexpr double Z_TAU = 0.06;   // s，轻量低通时间常数（原 0.2s 在突变时拖尾明显）
+  constexpr double Z_SNAP = 0.03;  // m，高度跳变超过 3cm 视为真实变化，立即跟上
   double z_use = z_anchor;
   if (is_static) {
-    if (has_z_lp_ && dt_ok) {
+    if (has_z_lp_ && dt_ok && std::abs(z_anchor - z_lp_) <= Z_SNAP) {
       const double a_z = dt_f / (Z_TAU + dt_f);
       z_lp_ += a_z * (z_anchor - z_lp_);
     } else {
