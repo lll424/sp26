@@ -28,6 +28,13 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
   // 用途：测试环境只有 1 块装甲板时，4 板模型会预测出 3 块幻影板，
   // 且 id 会在 0~3 之间乱跳（jumped 恒为真），a 被来回拽，w 完全不可信。
   single_armor_test_ = yaml["single_armor_test"] ? yaml["single_armor_test"].as<bool>() : false;
+
+  // 图像中心取相机主点 (cx, cy)，不再写死 1440×1080（迈德威视是 1280×1024）
+  img_center_ = cv::Point2f(1440 / 2, 1080 / 2);
+  if (yaml["camera_matrix"]) {
+    auto camera_matrix = yaml["camera_matrix"].as<std::vector<double>>();
+    if (camera_matrix.size() >= 6) img_center_ = cv::Point2f(camera_matrix[2], camera_matrix[5]);
+  }
 }
 
 std::string Tracker::state() const { return state_; }
@@ -54,10 +61,9 @@ std::list<Target> Tracker::track(
   // });
 
   // 优先选择靠近图像中心的装甲板
-  armors.sort([](const Armor & a, const Armor & b) {
-    cv::Point2f img_center(1440 / 2, 1080 / 2);  // TODO
-    auto distance_1 = cv::norm(a.center - img_center);
-    auto distance_2 = cv::norm(b.center - img_center);
+  armors.sort([this](const Armor & a, const Armor & b) {
+    auto distance_1 = cv::norm(a.center - img_center_);
+    auto distance_2 = cv::norm(b.center - img_center_);
     return distance_1 < distance_2;
   });
 
@@ -119,10 +125,9 @@ std::tuple<omniperception::DetectionResult, std::list<Target>> Tracker::track(
   }
 
   // 优先选择靠近图像中心的装甲板
-  armors.sort([](const Armor & a, const Armor & b) {
-    cv::Point2f img_center(1440 / 2, 1080 / 2);  // TODO
-    auto distance_1 = cv::norm(a.center - img_center);
-    auto distance_2 = cv::norm(b.center - img_center);
+  armors.sort([this](const Armor & a, const Armor & b) {
+    auto distance_1 = cv::norm(a.center - img_center_);
+    auto distance_2 = cv::norm(b.center - img_center_);
     return distance_1 < distance_2;
   });
 

@@ -132,11 +132,18 @@ io::Command Aimer::aim(
   //   0/2 号板 -> 基数 = 中心
   //   1/3 号板 -> 基数 = 中心 + h
   // 基数用预测前的 x[4]（静止时再过一层低通），避免把观测噪声引进来的 z 当基准（那会自证）。
+  //
+  // 垂直提前量限幅 ±MAX_Z_LEAD（2026-12-13）：
+  //   原做法是迭代中高度偏离首帧 >5cm 就整体退回首帧结果，但首帧没有算子弹飞行时间，
+  //   退回等于把水平提前量也一起丢掉，远距离运动目标的红框会在"有/无提前量"间来回跳。
+  //   迭代里高度变化只来自 vz×飞行时间这一项，所以直接在这里限幅，水平提前量不受影响。
+  constexpr double MAX_Z_LEAD = 0.05;  // m
   auto restore_z = [&](AimPoint & ap, double fly_time) {
     if (!ap.valid || ap.id < 0) return;
     const bool use_h = (ap.id == 1 || ap.id == 3);
     const double ft = std::min(fly_time, 0.5);  // 防止迭代里飞时长发散
-    ap.xyza[2] = z_use + (use_h ? h_anchor : 0.0) + vz_filtered_ * ft;
+    const double z_lead = std::clamp(vz_filtered_ * ft, -MAX_Z_LEAD, MAX_Z_LEAD);
+    ap.xyza[2] = z_use + (use_h ? h_anchor : 0.0) + z_lead;
   };
 
   auto ekf = target.ekf();
@@ -202,19 +209,6 @@ io::Command Aimer::aim(
 
     // 计算新弹道
     Eigen::Vector3d xyz = aim_point.xyza.head(3);
-
-    // 发散检测（2026-11-21 加）
-    // 迭代里每轮都会 predict 到 future + fly_time，而 fly_time 又依赖上一轮的 pitch，
-    // 构成正反馈：z 偏 → pitch 变大 → fly_time 变长 → z 偏得更多。
-    // vz 的观测噪声（装甲板只有 56mm 高，垂直方向像素少、噪声大）经这个正反馈
-    // 会被放大到几十厘米。实测 aim_z 的 sigma 只有 1cm，峰峰值却有 38cm。
-    // 这里用首帧结果做锚：偏离超过 5cm 就判定发散，退回首帧，不再迭代。
-    constexpr double MAX_Z_DRIFT = 0.05;  // m
-    if (std::abs(xyz.z() - xyz0.z()) > MAX_Z_DRIFT) {
-      debug_aim_point = aim_point0;
-      current_traj = trajectory0;
-      break;
-    }
 
     double d = std::sqrt(xyz.x() * xyz.x() + xyz.y() * xyz.y());
     // 枪口偏移修正，同上：h 以枪口为出发点
