@@ -44,12 +44,12 @@ public:
     bool enable_adaptive_q = false;  // 基于 NIS 平滑值动态缩放过程噪声 Q
     bool enable_robust_r = false;    // 基于单帧马氏距离（Huber-like）膨胀异常观测噪声 R
     double q_scale_min = 0.25;       // 稳态时 Q 缩放下限（降抖）
-    double q_scale_max = 4.0;        // 机动时 Q 缩放上限（抗滞后）
+    double q_scale_max = 3.0;        // 机动时 Q 缩放上限（抗滞后）
     double q_scale_init = 1.0;       // 初始 Q 缩放因子
-    double ema_alpha_up = 0.45;      // 机动触发时 NIS EMA 上升速率（快响应）
-    double ema_alpha_down = 0.10;    // 恢复稳态时 NIS EMA 下降速率（防震荡）
-    double nis_norm_low = 0.8;       // 归一化 NIS <= 此值视为稳态
-    double nis_norm_high = 2.5;      // 归一化 NIS >= 此值达到最大 Q 缩放
+    double ema_alpha_up = 0.25;      // 机动触发时 NIS EMA 上升速率（过滤单帧抖动，3~4帧响应真机动）
+    double ema_alpha_down = 0.18;    // 恢复稳态时 NIS EMA 下降速率（机动结束迅速回稳）
+    double nis_norm_low = 1.5;       // 归一化 NIS <= 此值视为稳态（4维下对应 NIS <= 6.0）
+    double nis_norm_high = 5.0;      // 归一化 NIS >= 此值达到最大 Q 缩放（4维下对应 NIS >= 20.0）
     double r_gate_scale = 2.0;       // 触发 R 膨胀的门限倍率（相对于 chi2_95）
     double r_scale_max = 25.0;       // 单帧 R 膨胀上限
   };

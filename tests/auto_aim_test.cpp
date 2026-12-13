@@ -184,6 +184,11 @@ int main(int argc, char * argv[])
       data["nis_fail"] = target.ekf().data.at("nis_fail");
       data["nees_fail"] = target.ekf().data.at("nees_fail");
       data["recent_nis_failures"] = target.ekf().data.at("recent_nis_failures");
+      if (target.ekf().data.count("q_scale")) {
+        data["q_scale"] = target.ekf().data.at("q_scale");
+        data["r_scale"] = target.ekf().data.at("r_scale");
+        data["nis_ema"] = target.ekf().data.at("nis_ema");
+      }
     }
 
     plotter.plot(data);

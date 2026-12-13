@@ -1,5 +1,7 @@
 #include "target.hpp"
 
+#include <cstdlib>
+#include <cstring>
 #include <numeric>
 
 #include "tools/logger.hpp"
@@ -48,19 +50,23 @@ Target::Target(
 
   ekf_ = tools::ExtendedKalmanFilter(x0, P0, x_add);  //初始化滤波器（预测量、预测量协方差）
 
-  // 针对自瞄高频短时场景启用自适应 Q + 鲁棒 R：
+  // 针对自瞄高频短时场景启用自适应 Q + 鲁棒 R（可用环境变量 EKF_ADAPTIVE=0 一键切回原版做 A/B 对比）：
   // - 常规机动目标：稳态时 Q 缩放到 0.25x（等效 v1=v2=25，压制静止角速度抖动），
   //   加速/变向/小陀螺启停时快速放大到 4.0x（等效 v1=v2=400，消除相位滞后）；
   // - 前哨站/基地：本身恒速或静止，仅开启单帧野值 R 膨胀保护。
-  tools::ExtendedKalmanFilter::AdaptiveConfig adaptive_cfg;
-  adaptive_cfg.enable_robust_r = true;
-  if (name != ArmorName::outpost && name != ArmorName::base) {
-    adaptive_cfg.enable_adaptive_q = true;
-    adaptive_cfg.q_scale_min = 0.25;
-    adaptive_cfg.q_scale_max = 4.0;
-    adaptive_cfg.q_scale_init = 1.0;
+  const char * env_adaptive = std::getenv("EKF_ADAPTIVE");
+  const bool use_adaptive = !(env_adaptive && std::strcmp(env_adaptive, "0") == 0);
+  if (use_adaptive) {
+    tools::ExtendedKalmanFilter::AdaptiveConfig adaptive_cfg;
+    adaptive_cfg.enable_robust_r = true;
+    if (name != ArmorName::outpost && name != ArmorName::base) {
+      adaptive_cfg.enable_adaptive_q = true;
+      adaptive_cfg.q_scale_min = 0.25;
+      adaptive_cfg.q_scale_max = 3.0;
+      adaptive_cfg.q_scale_init = 1.0;
+    }
+    ekf_.set_adaptive_config(adaptive_cfg);
   }
-  ekf_.set_adaptive_config(adaptive_cfg);
 }
 
 Target::Target(double x, double vyaw, double radius, double h) : armor_num_(4)
