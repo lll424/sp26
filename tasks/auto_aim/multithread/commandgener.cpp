@@ -63,6 +63,8 @@ void CommandGener::generate_command()
         data["cmd_t"] = tools::delta_time(std::chrono::steady_clock::now(), t0);
         data["cmd_yaw"] = command.yaw * 57.3;
         data["cmd_pitch"] = command.pitch * 57.3;
+        data["cmd_yaw_vel"] = command.yaw_vel * 57.3;
+        data["cmd_pitch_vel"] = command.pitch_vel * 57.3;
         data["shoot"] = command.shoot;
         data["horizon_distance"] = command.horizon_distance;
         plotter_.plot(data);

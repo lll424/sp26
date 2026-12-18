@@ -45,8 +45,8 @@ std::list<Target> Tracker::track(
   auto dt = tools::delta_time(t, last_timestamp_);
   last_timestamp_ = t;
 
-  // 时间间隔过长，说明可能发生了相机离线
-  if (state_ != "lost" && dt > 0.1) {
+  // 时间间隔过长，说明可能发生了相机离线（放宽至 0.2s，兼容虚拟机 CPU 偶发 110~150ms 卡顿）
+  if (state_ != "lost" && dt > 0.2) {
     tools::logger()->warn("[Tracker] Large dt: {:.3f}s", dt);
     state_ = "lost";
   }
@@ -118,8 +118,8 @@ std::tuple<omniperception::DetectionResult, std::list<Target>> Tracker::track(
   auto dt = tools::delta_time(t, last_timestamp_);
   last_timestamp_ = t;
 
-  // 时间间隔过长，说明可能发生了相机离线
-  if (state_ != "lost" && dt > 0.1) {
+  // 时间间隔过长，说明可能发生了相机离线（放宽至 0.2s，兼容虚拟机 CPU 偶发 110~150ms 卡顿）
+  if (state_ != "lost" && dt > 0.2) {
     tools::logger()->warn("[Tracker] Large dt: {:.3f}s", dt);
     state_ = "lost";
   }
