@@ -291,13 +291,18 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
     //
     //   σ=10cm 的理由：3σ = ±30cm，覆盖矩形车体的半径差与常见高度差，
     //   同时挡住 1 米级的失控漂移。
-    // 普通 4 板模式：P0_r = 2e-3（σ≈4.5cm，3σ≈±13.5cm），既挡住原 1.0 时的单板退化塌陷，
-    // 又能让滤波器自适应 0.20~0.35m 不同敌方车体的真实半径；单板联调时继续用 1e-4 锁住。
-    const double r_p0 = single_armor_test_ ? 1e-4 : 2e-3;
-    Eigen::VectorXd P0_dig{{1, 64, 1, 64, 1, 64, 0.4, 100, r_p0, 1e-2, 1e-2}};
-    target_ = Target(armor, t, 0.3, single_armor_test_ ? 1 : 4, P0_dig);
-    if (single_armor_test_)
+    if (single_armor_test_) {
+      Eigen::VectorXd P0_dig{{1, 64, 1, 64, 1, 64, 0.4, 100, 1e-4, 1e-2, 1e-2}};
+      target_ = Target(armor, t, 0.3, 1, P0_dig);
       tools::logger()->warn("[Tracker] single_armor_test 开启：按 1 块装甲板建模（仅供联调）");
+    } else {
+      // 多半径 IMM（5 档并行子模型）：无缝覆盖 [0.13, 0.47]m 任意敌车/靶架半径。
+      // 每个子模型半径仅保留 σ=2cm 微调余量（4e-4），彻底避免单板退化塌陷，
+      // 见双板或切板时按先验观测似然自动收敛到真实半径，无需手动写死半径初值。
+      const std::vector<double> candidate_radii = {0.18, 0.24, 0.30, 0.36, 0.42};
+      Eigen::VectorXd P0_dig{{1, 64, 1, 64, 1, 64, 0.4, 100, 4e-4, 1e-2, 1e-2}};
+      target_ = Target(armor, t, candidate_radii, 4, P0_dig);
+    }
   }
 
   return true;

@@ -208,6 +208,10 @@ int main(int argc, char * argv[])
 
       // 实际预测步长，用于核对 Q 的标定条件（Q 与 dt 强耦合）
       if (target.ekf().data.count("dt")) data["dt"] = target.ekf().data.at("dt");
+      if (target.ekf().data.count("imm_best_r")) {
+        data["imm_best_r"] = target.ekf().data.at("imm_best_r");
+        data["imm_best_w"] = target.ekf().data.at("imm_best_w");
+      }
     }
 
     // 云台响应情况

@@ -43,6 +43,7 @@ public:
   std::deque<int> recent_nis_failures{0};
   size_t window_size = 100;
   double last_nis = 0.0;
+  double last_log_det_s = 0.0;
   bool last_update_rejected = false;
 
 private:

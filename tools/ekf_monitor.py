@@ -51,7 +51,7 @@ STATS_WINDOW = 200          # nis 滑动统计窗口（帧）
 
 
 class Receiver:
-    def __init__(self, port, keys):
+    def __init__(self, port, keys, save_path=""):
         self.port = port
         self.keys = [k.strip() for k in keys.split(",") if k.strip()]
         self.latest = {}
@@ -60,6 +60,15 @@ class Receiver:
         self.src_count = Counter()   # 每个发送源的帧数（1=主循环 2=CommandGener）
         self.lock = threading.Lock()
         self.frame_count = 0
+        self.save_fp = open(save_path, "w", encoding="utf-8") if save_path else None
+        self.t_start = time.monotonic()
+
+    def close(self):
+        with self.lock:
+            if self.save_fp is not None:
+                self.save_fp.flush()
+                self.save_fp.close()
+                self.save_fp = None
 
     def start(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -80,6 +89,10 @@ class Receiver:
                 with self.lock:
                     self.frame_count += 1
                     self.latest = data
+                    if self.save_fp is not None:
+                        rec = dict(data)
+                        rec["rx_t"] = round(time.monotonic() - self.t_start, 4)
+                        self.save_fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
                     if "src" in data:
                         try:
                             self.src_count[int(data["src"])] += 1
@@ -296,20 +309,26 @@ def main():
                         help="曲线显示的帧数窗口")
     parser.add_argument("--stats", type=float, default=0,
                         help="采集 N 秒后打印统计并退出（用于标定 R）；0 表示持续绘图")
+    parser.add_argument("--save", default="",
+                        help="把每帧原始数据保存为 JSONL 文本文件（例如 logs/imm_test.jsonl）")
     args = parser.parse_args()
 
-    rx = Receiver(args.port, args.keys)
+    rx = Receiver(args.port, args.keys, args.save)
     rx.start()
     print("[ekf_monitor] 监听 127.0.0.1:%d，字段: %s" % (args.port, args.keys))
-    if args.stats > 0:
-        stats_mode(rx, args.stats)
-    elif not HAS_MPL:
-        terminal_mode(rx)
-    else:
-        try:
+    if args.save:
+        print("[ekf_monitor] 逐帧文本日志将保存到: %s" % args.save)
+    try:
+        if args.stats > 0:
+            stats_mode(rx, args.stats)
+        elif not HAS_MPL:
+            terminal_mode(rx)
+        else:
             plot_mode(rx, args.window)
-        except KeyboardInterrupt:
-            pass
+    except KeyboardInterrupt:
+        pass
+    finally:
+        rx.close()
     print("\n[ekf_monitor] 退出，共收到 %d 帧" % rx.frame_count)
     return 0
 
