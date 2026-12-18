@@ -69,19 +69,19 @@ serial_baud: 115200
 default_bullet_speed: 25.0
 
 # PID 参数（参考 new_detect_test 的 SerialPidConfig 默认）
-pid_yaw_kp: 0.42
+pid_yaw_kp: 0.52
 pid_yaw_ki: 0.05
 pid_yaw_kd: 0.010
 pid_yaw_i_zone: 3.0
 pid_yaw_i_max: 1.0
-pid_yaw_deadband: 0.12
+pid_yaw_deadband: 0.05
 pid_yaw_max_out: 30.0
-pid_pitch_kp: 0.38
+pid_pitch_kp: 0.3
 pid_pitch_ki: 0.00
 pid_pitch_kd: 0.008
 pid_pitch_i_zone: 2.0
 pid_pitch_i_max: 0.5
-pid_pitch_deadband: 0.12
+pid_pitch_deadband: 0.05
 pid_pitch_max_out: 10.0
 
 #####-----tracker参数-----#####
