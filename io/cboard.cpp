@@ -54,10 +54,12 @@ CBoard::CBoard(const std::string & config_path)
   pitch_deadband_ = rd("pid_pitch_deadband", 0.12);
   pitch_max_out_ = rd("pid_pitch_max_out", 10.0);
 
-  // ----- 打开串口 -----
+  // ----- 打开串口（支持 TTL / USB CDC 虚拟串口如 /dev/ttyACM0） -----
+  // 超时设 20ms：waitReadable() 有数据时微秒级立刻返回，无数据时 20ms 返回以便及时响应退出。
   try {
     serial_ = std::make_unique<serial::Serial>(
-      serial_port_, serial_baud_, serial::Timeout::simpleTimeout(100));
+      serial_port_, serial_baud_, serial::Timeout::simpleTimeout(20));
+    serial_->flushInput();  // 清掉打开前内核缓冲里积压的历史旧帧
   } catch (const std::exception & e) {
     throw std::runtime_error("Cannot open serial port " + serial_port_ + ": " + e.what());
   }
@@ -70,6 +72,7 @@ CBoard::CBoard(const std::string & config_path)
   tools::logger()->info("[Cboard] Waiting for gimbal feedback...");
   queue_.pop(data_ahead_);
   queue_.pop(data_behind_);
+  startup_done_.store(true, std::memory_order_release);
   tools::logger()->info(
     "[Cboard] Opened. {} @ {}, default bullet speed {:.2f} m/s", serial_port_, serial_baud_,
     bullet_speed);
@@ -79,6 +82,7 @@ CBoard::~CBoard()
 {
   running_ = false;
   if (rx_thread_.joinable()) rx_thread_.join();
+  if (serial_ && serial_->isOpen()) serial_->close();
 }
 
 // ---------------- 接收 ----------------
@@ -87,8 +91,30 @@ void CBoard::rx_loop()
 {
   std::string buf;
   while (running_) {
-    if (serial_->available()) {
-      buf += serial_->read(serial_->available());
+    try {
+      if (!serial_ || !serial_->isOpen()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        continue;
+      }
+
+      // 事件驱动阻塞等待（底层 pselect）：USB CDC 数据一到立刻唤醒，消除 1ms 轮询延迟；
+      // 无数据时按 read_timeout_constant (20ms) 超时返回以检查 running_。
+      if (!serial_->waitReadable()) continue;
+
+      const size_t n = serial_->available();
+      if (n > 0) {
+        buf += serial_->read(n);
+      } else {
+        // USB 虚拟串口拔线时 pselect 会立即就绪但 available()==0；
+        // 试读 1 字节用于检测断连或取走刚到的字节，防止 100% CPU 空转。
+        std::string chunk = serial_->read(1);
+        if (chunk.empty()) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          continue;
+        }
+        buf += chunk;
+      }
+
       // 按 '*' 分帧，与 new_detect_test 一致
       size_t pos;
       while ((pos = buf.find('*')) != std::string::npos) {
@@ -97,8 +123,10 @@ void CBoard::rx_loop()
       }
       // 防止电控长时间不发 '*' 导致 buf 无限增长
       if (buf.size() > 1024) buf.erase(0, buf.size() - 512);
+    } catch (const std::exception & e) {
+      tools::logger()->warn("[Cboard] Serial read error: {}", e.what());
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
 }
 
@@ -165,71 +193,50 @@ bool CBoard::parse_feedback(const std::string & pkt)
   {
     std::lock_guard<std::mutex> lk(rx_mutex_);
     rx_history_.push_back(d);
-    while (rx_history_.size() > 128) rx_history_.pop_front();
+    // USB CDC 500~1000Hz 下保留最近 512 帧（约 0.5~1.0s）用于无损时间插值
+    while (rx_history_.size() > 512) rx_history_.pop_front();
   }
 
-  queue_.push(d);
+  // 启动握手阶段向 queue_ 投递反馈帧，唤醒构造函数等待；启动后 imu_at 直接查询 rx_history_
+  if (!startup_done_.load(std::memory_order_acquire)) {
+    queue_.push(d);
+  }
   return true;
 }
 
-// ---------------- 姿态插值（接口不变，内部是构造出来的四元数） ----------------
+// ---------------- 姿态插值（接口不变，基于滑动历史窗做无损 SLERP） ----------------
 
 Eigen::Quaterniond CBoard::imu_at(std::chrono::steady_clock::time_point timestamp)
 {
-  // 2026-12-09 三次修复，最终版：
-  // 背景：改成串口后，姿态来自电控反馈帧；socat/真电控的反馈帧率（≥100Hz）
-  //   通常远高于相机帧率（~30Hz），所以相机帧的 timestamp 往往比所有反馈帧都旧。
-  // 正确语义：相机与云台刚性连接，用「最新的反馈姿态」就足够准，无需插值。
-  //
-  // 之前两版的 bug 根源：用跨帧残留的 data_ahead_/data_behind_ 做插值基准，
-  //   残留值一旦变旧/错位，姿态就被锁死或算错，表现为「板子移动后红框停在原地」。
-  //
-  // 最终做法：全部用局部变量，每帧独立重算，绝不依赖跨帧残留：
-  //   1) 把队列里 ≤ timestamp 的帧滚动到 local_ahead（最新的一帧）；
-  //   2) 第一个 > timestamp 的帧记为 local_behind 并停；
-  //   3) 若本轮滚出过 ahead 且有 behind，才做插值；否则直接用最新可用帧。
-  //   这样既不会阻塞，也不会锁死，每帧都是最新数据。
-  IMUData local_ahead;
-  IMUData local_behind;
-  bool has_ahead = false;
-  bool has_behind = false;
+  // 直接在 rx_history_ 滑动窗口中二分查找夹住 timestamp 的前后两帧做 SLERP：
+  //   1) 非破坏性查询：绝不会像 try_pop 抽空队列那样把姿态意外清零成 Identity()；
+  //   2) 配合 USB CDC 500~1000Hz 反馈，512 帧窗口覆盖 0.5~1.0s，相机帧几乎总能精准插值；
+  //   3) 若 timestamp 比最新反馈还新，平滑回退到最新真实姿态；永不阻塞主循环。
+  std::lock_guard<std::mutex> lk(rx_mutex_);
+  if (rx_history_.empty()) return Eigen::Quaterniond::Identity();
 
-  IMUData d;
-  while (queue_.try_pop(d)) {
-    if (d.timestamp <= timestamp) {
-      local_ahead = d;
-      has_ahead = true;
-    } else {
-      local_behind = d;
-      has_behind = true;
-      break;
-    }
+  if (timestamp <= rx_history_.front().timestamp) {
+    return rx_history_.front().q.normalized();
+  }
+  if (timestamp >= rx_history_.back().timestamp) {
+    return rx_history_.back().q.normalized();
   }
 
-  // 优先：有 behind（比 timestamp 新的帧）时，用 behind 之前的最近一帧做插值
-  if (has_behind) {
-    if (has_ahead) {
-      // 本轮真的滚出了夹住 timestamp 的两帧 → 插值
-      Eigen::Quaterniond q_a = local_ahead.q.normalized();
-      Eigen::Quaterniond q_b = local_behind.q.normalized();
-      auto t_a = local_ahead.timestamp;
-      auto t_b = local_behind.timestamp;
-      std::chrono::duration<double> t_ab = t_b - t_a;
-      if (t_ab.count() > 1e-9) {
-        std::chrono::duration<double> t_ac = timestamp - t_a;
-        double k = std::clamp(t_ac / t_ab, 0.0, 1.0);
-        return q_a.slerp(k, q_b).normalized();
-      }
-    }
-    // 没有 ahead（反馈帧普遍比相机帧新）→ 直接用最新 behind，这是正确语义
-    return local_behind.q.normalized();
-  }
+  auto it = std::lower_bound(
+    rx_history_.begin(), rx_history_.end(), timestamp,
+    [](const IMUData & item, const std::chrono::steady_clock::time_point & tp) {
+      return item.timestamp < tp;
+    });
 
-  // 没有 behind：队列里的帧都比 timestamp 旧 → 用滚出的最新 ahead
-  if (has_ahead) return local_ahead.q.normalized();
+  if (it == rx_history_.begin()) return it->q.normalized();
+  const auto & b = *it;
+  const auto & a = *std::prev(it);
+  const double t_ab = std::chrono::duration<double>(b.timestamp - a.timestamp).count();
+  if (t_ab <= 1e-9) return b.q.normalized();
 
-  // 队列完全空（从未收到反馈）→ 返回单位四元数
-  return Eigen::Quaterniond::Identity();
+  const double t_ac = std::chrono::duration<double>(timestamp - a.timestamp).count();
+  const double k = std::clamp(t_ac / t_ab, 0.0, 1.0);
+  return a.q.normalized().slerp(k, b.q.normalized()).normalized();
 }
 
 // ---------------- PID 与发送 ----------------
