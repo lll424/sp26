@@ -27,6 +27,9 @@ public:
   Target(
     const Armor & armor, std::chrono::steady_clock::time_point t, double radius, int armor_num,
     Eigen::VectorXd P0_dig);
+  Target(
+    const Armor & armor, std::chrono::steady_clock::time_point t,
+    const std::vector<double> & candidate_radii, int armor_num, Eigen::VectorXd P0_dig);
   Target(double x, double vyaw, double radius, double h);
 
   void predict(std::chrono::steady_clock::time_point t);
@@ -46,6 +49,18 @@ public:
   bool checkinit();
 
 private:
+  struct RadiusModel
+  {
+    tools::ExtendedKalmanFilter ekf;
+    double base_radius = 0.28;
+    double weight = 1.0;
+    int last_id = 0;
+    int update_count = 0;
+    int reject_streak = 0;  // 连续被 nis_gate 拒收的次数，用于触发软吸收防死锁
+    bool jumped = false;
+    bool alive = true;
+  };
+
   int armor_num_;
   int switch_count_;
   int update_count_;
@@ -53,9 +68,16 @@ private:
   bool is_switch_, is_converged_;
 
   tools::ExtendedKalmanFilter ekf_;
+  std::vector<RadiusModel> models_;  // 非空时启用多半径 IMM（适配不同尺寸敌车）
+  size_t best_model_idx_ = 0;
   std::chrono::steady_clock::time_point t_;
 
   bool update_ypda(const Armor & armor, int id);  // yaw pitch distance angle
+  bool update_single_model(RadiusModel & model, const Armor & armor, double & log_likelihood);
+  void fuse_models();
+  bool is_state_valid(const Eigen::VectorXd & x) const;
+  int match_armor_id(const Eigen::VectorXd & x, const Armor & armor) const;
+  std::vector<Eigen::Vector4d> armor_xyza_list_for(const Eigen::VectorXd & x) const;
 
   Eigen::Vector3d h_armor_xyz(const Eigen::VectorXd & x, int id) const;
   Eigen::MatrixXd h_jacobian(const Eigen::VectorXd & x, int id) const;

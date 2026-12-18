@@ -71,6 +71,22 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   // nis 会系统性趋近 0（实测恒为 0.00），一致性检验彻底失效
   double nis = residual_prior.dot(S_ldlt.solve(residual_prior));
 
+  // 先验创新协方差的对数行列式 log|S|，供多模型 IMM 计算观测对数似然使用
+  double log_det_s = 0.0;
+  bool s_pos_def = (S_ldlt.info() == Eigen::Success);
+  if (s_pos_def) {
+    const auto d_vec = S_ldlt.vectorD();
+    for (Eigen::Index i = 0; i < d_vec.size(); ++i) {
+      if (d_vec[i] > 1e-18 && std::isfinite(d_vec[i])) {
+        log_det_s += std::log(d_vec[i]);
+      } else {
+        s_pos_def = false;
+        break;
+      }
+    }
+  }
+  last_log_det_s = s_pos_def ? log_det_s : 0.0;
+
   // 卡方检验阈值：取 95% 置信水平，自由度由维度自动确定
   const double nis_threshold = chi2_95(static_cast<int>(z.rows()));
   const bool nis_failed = !std::isfinite(nis) || nis > nis_threshold;
