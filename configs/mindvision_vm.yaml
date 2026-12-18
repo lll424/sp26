@@ -60,7 +60,7 @@ max_rectangular_error: 40
 # 符号：yaw 左+右-，pitch 下+上-，单位一律是度。
 # ⚠️ 电控那边不要再做伺服（双环串联会震荡）。
 # ⚠️ 联调前提：电控必须先上电并持续发反馈帧(建议 >=50Hz)，否则视觉启动会卡在等反馈。
-serial_port: "/dev/ttyUSB1"
+serial_port: "/dev/ttyUSB0"
 serial_baud: 115200
 
 # 简易云台没有裁判系统弹速帧，但弹道解算必须要弹速，否则永远不出瞄准角。
@@ -93,7 +93,7 @@ outpost_max_temp_lost_count: 75
 # 4 板模型会预测出 3 块幻影板，且装甲板 id 会在 0~3 之间乱跳（jumped 恒为真），
 # 转角 a 被反复拽动，w 完全不可信。开启后按 1 块板建模，
 # 预测的装甲板位置和实物一一对应。上车务必改回 false。
-single_armor_test: true
+single_armor_test: false
 
 #####-----aimer参数-----#####
 yaw_offset: 0
