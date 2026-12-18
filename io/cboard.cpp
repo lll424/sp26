@@ -46,6 +46,8 @@ CBoard::CBoard(const std::string & config_path)
   yaw_i_max_ = rd("pid_yaw_i_max", 1.0);
   yaw_deadband_ = rd("pid_yaw_deadband", 0.12);
   yaw_max_out_ = rd("pid_yaw_max_out", 30.0);
+  yaw_kff_ = rd("pid_yaw_kff", 0.0);
+  yaw_ff_max_ = rd("pid_yaw_ff_max", 6.0);
   pitch_kp_ = rd("pid_pitch_kp", 0.38);
   pitch_ki_ = rd("pid_pitch_ki", 0.00);
   pitch_kd_ = rd("pid_pitch_kd", 0.008);
@@ -53,6 +55,8 @@ CBoard::CBoard(const std::string & config_path)
   pitch_i_max_ = rd("pid_pitch_i_max", 0.5);
   pitch_deadband_ = rd("pid_pitch_deadband", 0.12);
   pitch_max_out_ = rd("pid_pitch_max_out", 10.0);
+  pitch_kff_ = rd("pid_pitch_kff", 0.0);
+  pitch_ff_max_ = rd("pid_pitch_ff_max", 3.0);
 
   // ----- 打开串口（支持 TTL / USB CDC 虚拟串口如 /dev/ttyACM0） -----
   // 超时设 20ms：waitReadable() 有数据时微秒级立刻返回，无数据时 20ms 返回以便及时响应退出。
@@ -179,13 +183,13 @@ bool CBoard::parse_feedback(const std::string & pkt)
   }
 
   // 欧拉角 → 四元数（简易两轴云台没有 roll，按 0 处理）
-  // 约定：世界系 x 前 / y 左 / z 上；yaw 绕 +z（左正），pitch 绕 +y（下正）。
-  // 保持与原 CAN IMU 四元数 (w,x,y,z) 相同的接口，上层 aimer 无需改动。
-  // ⚠️ 若联调发现云台往反方向转，优先核对这里的符号与电控发角的符号是否一致。
+  // 约定：世界系 x 前 / y 左 / z 上；yaw 绕 +z（左正），pitch 绕 +y（右手定则绕 +y 正转即向下压，下正）。
+  // 2026-12-19 修复：原代码误写成 -pitch，导致云台俯仰变化 Δp 时世界系 z_p 反向放大 -2Δp（实测斜率 -2.20），
+  // 造成 pitch 严重正反馈超调/震荡；去掉负号后世界系目标高度保持静止不变。
   constexpr double kDeg2Rad = 3.14159265358979323846 / 180.0;
   Eigen::Quaterniond q =
     Eigen::AngleAxisd(yaw * kDeg2Rad, Eigen::Vector3d::UnitZ()) *
-    Eigen::AngleAxisd(-pitch * kDeg2Rad, Eigen::Vector3d::UnitY());
+    Eigen::AngleAxisd(pitch * kDeg2Rad, Eigen::Vector3d::UnitY());
   q.normalize();
 
   IMUData d{q, yaw, pitch, std::chrono::steady_clock::now()};
@@ -339,16 +343,55 @@ void CBoard::send(Command command)
   if (command.control && has_fb) {
     const double err_yaw = wrap_deg_180(target_yaw_deg - fb.yaw_deg);
     const double err_pitch = target_pitch_deg - fb.pitch_deg;
-    dyaw = pid_yaw_.step(
+    const double pid_yaw_out = pid_yaw_.step(
       err_yaw, true, fb.yaw_deg, dt, yaw_kp_, yaw_ki_, yaw_kd_, yaw_i_zone_, yaw_i_max_,
       yaw_deadband_, yaw_max_out_);
-    dpitch = pid_pitch_.step(
+    const double pid_pitch_out = pid_pitch_.step(
       err_pitch, true, fb.pitch_deg, dt, pitch_kp_, pitch_ki_, pitch_kd_, pitch_i_zone_,
       pitch_i_max_, pitch_deadband_, pitch_max_out_);
+
+    // 解析目标角速度前馈：不增大 kp（避免静态震荡）即可大幅消除匀速/陀螺跟枪拖尾。
+    // 带三重保护：一阶低通去噪 + 静止微速死区（<2°/s 清零）+ 切板反向抑制（防拖慢甩枪）。
+    auto calc_ff = [&](double raw_vel_rad, double & vel_lp_deg, double err_deg, double kff,
+                       double ff_max) -> double {
+      if (kff <= 0.0 || !std::isfinite(raw_vel_rad)) {
+        vel_lp_deg = 0.0;
+        return 0.0;
+      }
+      const double vel_deg = raw_vel_rad * kRad2Deg;
+      constexpr double kFfTau = 0.03;  // s，低通平滑时间常数
+      if (dt > 1e-4 && dt < 0.2) {
+        const double alpha = dt / (kFfTau + dt);
+        vel_lp_deg += alpha * (vel_deg - vel_lp_deg);
+      } else {
+        vel_lp_deg = vel_deg;
+      }
+      // 静止/微速死区：目标几乎不动时前馈清零，保证静态零抖动
+      constexpr double kVelDeadbandDeg = 2.0;
+      if (std::abs(vel_lp_deg) < kVelDeadbandDeg) return 0.0;
+
+      double ff = std::clamp(kff * vel_lp_deg, -ff_max, ff_max);
+      // 切板反向抑制：误差 >5° 且前馈与误差反向时置零，误差从 5° 收敛到 2° 时线性淡入辅助刹停
+      if (err_deg * ff < 0.0 && std::abs(err_deg) > 2.0) {
+        const double scale = std::clamp((5.0 - std::abs(err_deg)) / 3.0, 0.0, 1.0);
+        ff *= scale;
+      }
+      return ff;
+    };
+
+    const double ff_yaw =
+      calc_ff(command.yaw_vel, ff_yaw_vel_lp_, err_yaw, yaw_kff_, yaw_ff_max_);
+    const double ff_pitch =
+      calc_ff(command.pitch_vel, ff_pitch_vel_lp_, err_pitch, pitch_kff_, pitch_ff_max_);
+
+    dyaw = std::clamp(pid_yaw_out + ff_yaw, -yaw_max_out_, yaw_max_out_);
+    dpitch = std::clamp(pid_pitch_out + ff_pitch, -pitch_max_out_, pitch_max_out_);
   } else {
-    // 未锁定目标 / 无反馈：发零增量让云台保持不动，并清掉积分防止复锁时冲一下
+    // 未锁定目标 / 无反馈：发零增量让云台保持不动，并清掉积分与前馈记忆防止复锁时冲一下
     pid_yaw_.reset();
     pid_pitch_.reset();
+    ff_yaw_vel_lp_ = 0.0;
+    ff_pitch_vel_lp_ = 0.0;
   }
 
   // 发送帧与 new_detect_test 完全一致：r <dyaw_deg> <dpitch_deg> #

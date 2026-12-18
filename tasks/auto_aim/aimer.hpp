@@ -79,6 +79,9 @@ private:
   // 导致 vz_filtered 在 0 和真实值之间跳、z_lp 在滞后值和实时值之间跳，
   // 反而制造出新的抖动。进用 0.2、出用 0.3，留 0.1 的死区。
   bool was_static_ = false;
+  // 小陀螺选板模式的迟滞状态：|w| > 2.0 rad/s 进入陀螺选板，|w| < 1.2 rad/s 才退出，
+  // 防止 w 在 2.0 附近轻微波动时在「小陀螺/普通锁定」间单帧横跳，导致指令突变 20°。
+  bool is_spin_mode_ = false;
 
   AimPoint choose_aim_point(const Target & target);
 };

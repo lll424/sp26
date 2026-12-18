@@ -43,6 +43,8 @@ io::Command Aimer::aim(
     has_z_lp_ = false;
     has_last_aim_time_ = false;
     was_static_ = false;
+    is_spin_mode_ = false;
+    lock_id_ = -1;
     vz_filtered_ = 0.0;
     has_last_cmd_ = false;
     return {false, false, 0, 0};
@@ -193,6 +195,7 @@ io::Command Aimer::aim(
   double prev_fly_time = trajectory0.fly_time;
   tools::Trajectory current_traj = trajectory0;
   std::vector<Target> iteration_target(10, target);  // 创建10个目标副本用于迭代预测
+  int last_iter = -1;
 
   for (int iter = 0; iter < 10; ++iter) {
     // 预测目标在 future + prev_fly_time 时刻的位置
@@ -203,6 +206,7 @@ io::Command Aimer::aim(
     auto aim_point = choose_aim_point(iteration_target[iter]);
     restore_z(aim_point, prev_fly_time);
     debug_aim_point = aim_point;
+    last_iter = iter;
     if (!aim_point.valid) {
       return {false, false, 0, 0};
     }
@@ -236,6 +240,33 @@ io::Command Aimer::aim(
   double yaw = std::atan2(final_xyz.y(), final_xyz.x()) + yaw_offset_;
   double pitch = -(current_traj.pitch + pitch_offset_);  //世界坐标系下pitch向上为负
 
+  // 解析计算最终瞄准装甲板的世界系角速度（rad/s），用于速度前馈：
+  // 直接由 EKF 车心速度 + 旋转切向速度解析求导，零微分噪点且切板瞬间无尖峰。
+  double yaw_vel = 0.0;
+  double pitch_vel = 0.0;
+  {
+    const Target & final_t = (last_iter >= 0) ? iteration_target[last_iter] : target;
+    const Eigen::VectorXd fx = final_t.ekf_x();
+    const double fa = debug_aim_point.xyza[3];
+    const bool use_l = (debug_aim_point.id == 1 || debug_aim_point.id == 3);
+    const double fr = use_l ? (fx[8] + fx[9]) : fx[8];
+    // armor_x = xc - r cos(a), armor_y = yc - r sin(a) -> 导数如下
+    const double vax = fx[1] + fr * fx[7] * std::sin(fa);
+    const double vay = fx[3] - fr * fx[7] * std::cos(fa);
+    const double vaz = vz_filtered_;  // 静止时已自动清零，避免垂直噪声前馈
+
+    const double rho2 = final_xyz.x() * final_xyz.x() + final_xyz.y() * final_xyz.y();
+    const double rho = std::sqrt(std::max(rho2, 1e-4));
+    const double dz_m = final_xyz.z() - muzzle_height_;
+    const double r3d2 = std::max(rho2 + dz_m * dz_m, 1e-4);
+
+    const double yv = (final_xyz.x() * vay - final_xyz.y() * vax) / std::max(rho2, 1e-4);
+    const double rho_dot = (final_xyz.x() * vax + final_xyz.y() * vay) / rho;
+    const double pv = -(rho * vaz - dz_m * rho_dot) / r3d2;  // 世界系 pitch 下正上负
+    if (std::isfinite(yv)) yaw_vel = std::clamp(yv, -10.0, 10.0);
+    if (std::isfinite(pv)) pitch_vel = std::clamp(pv, -6.0, 6.0);
+  }
+
   // 输出限幅（2026-11-21 加）
   // 上游偶发尖峰（EKF 预测被 vz 噪声推偏、迭代发散、跳板）会让 yaw/pitch
   // 在一帧内跳十几度，直接发 CAN 就是云台暴冲。这里限制单次调用的最大变化量。
@@ -252,7 +283,7 @@ io::Command Aimer::aim(
   last_pitch_ = pitch;
   has_last_cmd_ = true;
 
-  return {true, false, yaw, pitch};
+  return {true, false, yaw, pitch, 0.0, yaw_vel, pitch_vel};
 }
 
 io::Command Aimer::aim(
@@ -292,8 +323,16 @@ AimPoint Aimer::choose_aim_point(const Target & target)
     delta_angle_list.emplace_back(delta_angle);
   }
 
+  // 小陀螺模式迟滞判定：|w| > 2.0 进入，|w| < 1.2 退出，避免在 2.0 附近反复横跳
+  const double abs_w = std::abs(target.ekf_x()[7]);
+  if (target.name == ArmorName::outpost) {
+    is_spin_mode_ = true;
+  } else {
+    is_spin_mode_ = is_spin_mode_ ? (abs_w >= 1.2) : (abs_w > 2.0);
+  }
+
   // 不考虑小陀螺
-  if (std::abs(target.ekf_x()[7]) <= 2 && target.name != ArmorName::outpost) {
+  if (!is_spin_mode_) {
     // 选择在可射击范围内的装甲板
     std::vector<int> id_list;
     for (int i = 0; i < armor_num; i++) {

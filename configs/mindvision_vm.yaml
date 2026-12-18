@@ -76,6 +76,10 @@ pid_yaw_i_zone: 3.0
 pid_yaw_i_max: 1.0
 pid_yaw_deadband: 0.05
 pid_yaw_max_out: 30.0
+# 角速度前馈（单位 s）：每 1 deg/s 目标角速度叠加的增量（度），不加 kp 即可消除动态跟枪拖尾
+# 实机辨识云台增益约 12.6 (deg/s)/deg -> 理论 1/G ≈ 0.079s，先取保守值 0.05（可按拖尾微调 0.04~0.08）
+pid_yaw_kff: 0.05
+pid_yaw_ff_max: 6.0
 pid_pitch_kp: 0.2
 pid_pitch_ki: 0.00
 pid_pitch_kd: 0.008
@@ -83,6 +87,9 @@ pid_pitch_i_zone: 2.0
 pid_pitch_i_max: 0.5
 pid_pitch_deadband: 0.05
 pid_pitch_max_out: 10.0
+# 地面目标竖直方向几乎无高速机动，pitch 前馈设为 0 避免放大垂直观测噪声
+pid_pitch_kff: 0.0
+pid_pitch_ff_max: 3.0
 
 #####-----tracker参数-----#####
 min_detect_count: 5

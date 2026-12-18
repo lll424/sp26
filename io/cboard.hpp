@@ -111,17 +111,21 @@ private:
 
   PidAxis pid_yaw_;
   PidAxis pid_pitch_;
+  double ff_yaw_vel_lp_ = 0.0;
+  double ff_pitch_vel_lp_ = 0.0;
   std::chrono::steady_clock::time_point last_pid_time_;
   bool has_last_pid_time_ = false;
 
   std::string serial_port_;
   int serial_baud_;
-  // yaw 轴 PID
+  // yaw 轴 PID + 速度前馈
   double yaw_kp_, yaw_ki_, yaw_kd_;
   double yaw_i_zone_, yaw_i_max_, yaw_deadband_, yaw_max_out_;
-  // pitch 轴 PID
+  double yaw_kff_ = 0.0, yaw_ff_max_ = 6.0;
+  // pitch 轴 PID + 速度前馈
   double pitch_kp_, pitch_ki_, pitch_kd_;
   double pitch_i_zone_, pitch_i_max_, pitch_deadband_, pitch_max_out_;
+  double pitch_kff_ = 0.0, pitch_ff_max_ = 3.0;
 };
 
 }  // namespace io
