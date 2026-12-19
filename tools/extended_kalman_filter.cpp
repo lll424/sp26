@@ -59,23 +59,25 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   const Eigen::VectorXd & z, const Eigen::MatrixXd & H, const Eigen::MatrixXd & R,
   std::function<Eigen::VectorXd(const Eigen::VectorXd &)> h,
   std::function<Eigen::VectorXd(const Eigen::VectorXd &, const Eigen::VectorXd &)> z_subtract,
-  double nis_gate)
+  double nis_gate, double geom_gamma, const Eigen::MatrixXd * R_nis)
 {
   Eigen::VectorXd x_prior = x;
-  Eigen::MatrixXd S_prior = H * P * H.transpose() + R;  // 先验创新协方差
-  Eigen::LDLT<Eigen::MatrixXd> S_ldlt(S_prior);
+  Eigen::MatrixXd S_pred = H * P * H.transpose();
+  const Eigen::MatrixXd & R_eval = (R_nis != nullptr) ? *R_nis : R;
+  Eigen::MatrixXd S_eval = 0.5 * (S_pred + R_eval + (S_pred + R_eval).transpose());
+  Eigen::LDLT<Eigen::MatrixXd> S_eval_ldlt(S_eval);
   Eigen::VectorXd residual_prior = z_subtract(z, h(x_prior));  // 先验残差，卡方检验唯一正确的输入
 
   /// 卡方检验（先算先验 NIS，再决定是否门控拒收）
   // 必须用先验残差与先验创新协方差：若用后验量，残差已被卡尔曼增益吸收，
   // nis 会系统性趋近 0（实测恒为 0.00），一致性检验彻底失效
-  double nis = residual_prior.dot(S_ldlt.solve(residual_prior));
+  double nis = residual_prior.dot(S_eval_ldlt.solve(residual_prior));
 
   // 先验创新协方差的对数行列式 log|S|，供多模型 IMM 计算观测对数似然使用
   double log_det_s = 0.0;
-  bool s_pos_def = (S_ldlt.info() == Eigen::Success);
+  bool s_pos_def = (S_eval_ldlt.info() == Eigen::Success);
   if (s_pos_def) {
-    const auto d_vec = S_ldlt.vectorD();
+    const auto d_vec = S_eval_ldlt.vectorD();
     for (Eigen::Index i = 0; i < d_vec.size(); ++i) {
       if (d_vec[i] > 1e-18 && std::isfinite(d_vec[i])) {
         log_det_s += std::log(d_vec[i]);
@@ -117,14 +119,39 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
     data["nees_fail"] = 0.0;
     return x;
   }
+
+  Eigen::MatrixXd K;
+  if (R_nis == nullptr) {
+    K = S_eval_ldlt.solve(H * P).transpose();
+  } else {
+    Eigen::MatrixXd S_upd = 0.5 * (S_pred + R + (S_pred + R).transpose());
+    Eigen::LDLT<Eigen::MatrixXd> S_upd_ldlt(S_upd);
+    if (S_upd_ldlt.info() != Eigen::Success) {
+      last_update_rejected = true;
+      return x;
+    }
+    K = S_upd_ldlt.solve(H * P).transpose();
+  }
+  if (!K.allFinite()) {
+    last_update_rejected = true;
+    return x;
+  }
   last_update_rejected = false;
 
-  Eigen::MatrixXd K = S_ldlt.solve(H * P).transpose();
+  // 刚体几何软阻尼：仅缩放最后 3 维（r, l, h）的卡尔曼增益，
+  // 配合 Joseph 形式协方差更新可严格保持 P 的对称半正定性
+  if (geom_gamma < 1.0 && K.rows() >= 11) {
+    const double g = std::clamp(geom_gamma, 0.0, 1.0);
+    K.bottomRows(3) *= g;
+  }
+
   Eigen::VectorXd dx = K * residual_prior;
 
   // Stable Compution of the Posterior Covariance
   // https://github.com/rlabbe/Kalman-and-Bayesian-Filters-in-Python/blob/master/07-Kalman-Filter-Math.ipynb
-  P = (I - K * H) * P * (I - K * H).transpose() + K * R * K.transpose();
+  Eigen::MatrixXd I_KH = I - K * H;
+  P = I_KH * P * I_KH.transpose() + K * R * K.transpose();
+  P = 0.5 * (P + P.transpose());
 
   x = x_add(x_prior, dx);
 

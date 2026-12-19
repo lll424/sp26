@@ -1,7 +1,9 @@
 #include "target.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <limits>
 #include <numeric>
 
 #include "tools/logger.hpp"
@@ -11,6 +13,12 @@ namespace auto_aim
 {
 namespace
 {
+constexpr double kYawNisThresh = 7.5;    // ~2.74σ：单轴 PnP 朝向翻支/正对跳变硬化阈值
+constexpr double kChi2_4_95 = 9.488;     // χ²(4, 0.95)
+constexpr double kChi2_4_99 = 13.277;    // χ²(4, 0.99)：4D Huber 膨胀起效阈值
+constexpr double kChi2_8_95 = 15.507;    // χ²(8, 0.95)
+constexpr double kMaxGeomDaRad = 56.0 * CV_PI / 180.0;  // 超过 56° 大斜角时冻结刚体几何 (r, l, h)
+
 // 防止夹角求和出现异常值
 Eigen::VectorXd ekf_x_add(const Eigen::VectorXd & a, const Eigen::VectorXd & b)
 {
@@ -35,6 +43,243 @@ tools::ExtendedKalmanFilter make_armor_ekf(
   Eigen::MatrixXd P0 = P0_dig.asDiagonal();
   return tools::ExtendedKalmanFilter(x0, P0, ekf_x_add);
 }
+
+Eigen::MatrixXd build_cwna_Q(double dt, double q_xy, double q_z, double q_w)
+{
+  const double a = dt * dt * dt / 3.0;
+  const double b = dt * dt / 2.0;
+  const double c = dt;
+  // clang-format off
+  Eigen::MatrixXd Q{
+    {a * q_xy, b * q_xy,        0,        0,       0,       0,       0,       0, 0, 0, 0},
+    {b * q_xy, c * q_xy,        0,        0,       0,       0,       0,       0, 0, 0, 0},
+    {       0,        0, a * q_xy, b * q_xy,       0,       0,       0,       0, 0, 0, 0},
+    {       0,        0, b * q_xy, c * q_xy,       0,       0,       0,       0, 0, 0, 0},
+    {       0,        0,        0,        0, a * q_z, b * q_z,       0,       0, 0, 0, 0},
+    {       0,        0,        0,        0, b * q_z, c * q_z,       0,       0, 0, 0, 0},
+    {       0,        0,        0,        0,       0,       0, a * q_w, b * q_w, 0, 0, 0},
+    {       0,        0,        0,        0,       0,       0, b * q_w, c * q_w, 0, 0, 0},
+    {       0,        0,        0,        0,       0,       0,       0,       0, 0, 0, 0},
+    {       0,        0,        0,        0,       0,       0,       0,       0, 0, 0, 0},
+    {       0,        0,        0,        0,       0,       0,       0,       0, 0, 0, 0}
+  };
+  // clang-format on
+  return Q;
+}
+
+// 随距离与装甲板倾角自适应的物理观测噪声矩阵 R（4x4）：
+//   - yaw/pitch：兼顾像素精度与云台 IMU 时间同步误差（σ=0.01 rad ≈ 0.57°）
+//   - dist：结合近距大斜角灯条透视拉长（sin(da)）与远距单目 PnP 二次方误差（d²）
+//   - angle：同时覆盖大斜角透视退化（sin²(da)）与正对小角度（|da|<16°）平面 PnP 灵敏度盲区
+Eigen::Matrix4d compute_base_R(const Armor & armor)
+{
+  const Eigen::VectorXd & ypd = armor.ypd_in_world;
+  const Eigen::VectorXd & ypr = armor.ypr_in_world;
+  const double dist = std::max(ypd[2], 0.5);
+  const double delta_angle = std::abs(tools::limit_rad(ypr[0] - ypd[0]));
+  const double s_da = std::sin(std::min(delta_angle, CV_PI / 2.0));
+
+  const double sigma_dist = 0.025 + 0.075 * s_da + 0.007 * dist * dist;
+  const double front_bump = 0.055 * std::exp(-(delta_angle * delta_angle) / 0.08);
+  const double sigma_angle = 0.065 + 0.015 * dist + 0.06 * s_da * s_da + front_bump;
+
+  Eigen::Matrix4d R = Eigen::Matrix4d::Zero();
+  R(0, 0) = 1e-4;
+  R(1, 1) = 1e-4;
+  R(2, 2) = sigma_dist * sigma_dist;
+  R(3, 3) = sigma_angle * sigma_angle;
+  return R;
+}
+
+struct HardenedPlateR
+{
+  Eigen::Matrix4d R_yaw;    // 仅对异常朝向通道硬化（保留 3D 位置与真实位置 NIS）
+  Eigen::Matrix4d R_eff;    // 在 R_yaw 基础上叠加 S-scaled Huber 整体抗野值膨胀
+  bool yaw_hardened = false;
+};
+
+// 借鉴自 new_detect_test 的分通道朝向翻支保护 + S-scaled Huber 鲁棒观测方差：
+//   1. 当单轴朝向新息 nis_yaw > 7.5（典型 PnP 镜像翻支或正对跳变）时，仅拉大 R(3,3)，
+//      丢弃坏朝向角但 100% 保留准确的 3D 位置 (yaw, pitch, dist)；
+//   2. 当 4D 整体马氏距离超过 χ²(4, 0.99)=13.277 时，按 S 比例平滑膨胀 R，
+//      温和吸收突发机动或中等离群，不再因硬拒收饿死。
+HardenedPlateR harden_plate_R(
+  const Eigen::Matrix4d & S_pred, const Eigen::Matrix4d & R_base, const Eigen::Vector4d & y,
+  int update_count)
+{
+  HardenedPlateR out;
+  out.R_yaw = R_base;
+
+  // 即使在建目标后的第 1 帧（update_count == 0），若出现 >43° 单帧朝向突变（典型 PnP 镜像翻支），
+  // 也要立刻单轴硬化 R(3,3)，防止高初值协方差 P0_w=100 把 w 瞬间拽爆至 >25 rad/s 导致误发散。
+  const double s_yaw = std::max(S_pred(3, 3) + R_base(3, 3), 1e-12);
+  const double nis_yaw = (y[3] * y[3]) / s_yaw;
+  const double nis_thresh = (update_count > 4) ? kYawNisThresh : 12.0;
+  const bool gross_flip = (std::abs(y[3]) > 0.75);
+  const bool nis_flip = (update_count >= 1) && (nis_yaw > nis_thresh);
+  if (std::isfinite(nis_yaw) && (nis_flip || gross_flip)) {
+    const double r_factor = std::max(nis_yaw / nis_thresh, std::abs(y[3]) / 0.30);
+    const double yaw_scale = std::min(r_factor * r_factor, 1e5);
+    out.R_yaw(3, 3) = R_base(3, 3) + (yaw_scale - 1.0) * s_yaw;
+    out.yaw_hardened = true;
+  }
+
+  out.R_eff = out.R_yaw;
+  Eigen::Matrix4d S_yaw = 0.5 * (S_pred + out.R_yaw + (S_pred + out.R_yaw).transpose());
+  Eigen::LDLT<Eigen::Matrix4d> ldlt(S_yaw);
+  if (ldlt.info() == Eigen::Success) {
+    const double d2 = y.dot(ldlt.solve(y));
+    if (update_count > 4 && std::isfinite(d2) && d2 > kChi2_4_99) {
+      double ratio = d2 / kChi2_4_99;
+      if (update_count > 6 && d2 > 60.0) {
+        ratio *= (d2 / 60.0);
+      }
+      ratio = std::min(ratio, 500.0);
+      out.R_eff += (ratio - 1.0) * S_yaw;
+    }
+  }
+  return out;
+}
+
+// 4D 观测：通过 Schur 补严格分离位置通道能量 e_pos 与旋转通道能量 e_rot
+void compute_channel_energies_4d(
+  const Eigen::Matrix4d & S_eval, const Eigen::Vector4d & y, double & e_pos, double & e_rot)
+{
+  e_pos = 1.0;
+  e_rot = 1.0;
+  Eigen::Matrix4d S_sym = 0.5 * (S_eval + S_eval.transpose());
+  Eigen::FullPivLU<Eigen::Matrix4d> lu(S_sym);
+  if (!lu.isInvertible()) return;
+  const Eigen::Matrix4d S_inv = lu.inverse();
+
+  const Eigen::Vector3d y_pos = y.head<3>();
+  const Eigen::Vector3d u = S_inv.block<3, 1>(0, 3);
+  const double v = std::max(S_inv(3, 3), 1e-12);
+  const double uy = u.dot(y_pos);
+  const double nis_pos = std::max(0.0, y_pos.dot(S_inv.block<3, 3>(0, 0) * y_pos) - (uy * uy) / v);
+  const double yaw_b_nis = (y[0] * y[0]) / std::max(S_sym(0, 0), 1e-12);
+  e_pos = std::max(nis_pos / 3.0, yaw_b_nis);
+  e_rot = (y[3] * y[3]) / std::max(S_sym(3, 3), 1e-12);
+}
+
+// 8D 双板联合观测：6D 位置块能量 + 2D 旋转块闭式能量
+void compute_channel_energies_8d(
+  const Eigen::Matrix<double, 8, 8> & S_eval, const Eigen::Matrix<double, 8, 1> & y,
+  double & e_pos, double & e_rot)
+{
+  e_pos = 1.0;
+  e_rot = 1.0;
+  constexpr std::array<int, 6> kPos6 = {0, 1, 2, 4, 5, 6};
+  Eigen::Matrix<double, 6, 1> yp6;
+  Eigen::Matrix<double, 6, 6> S_p6;
+  for (int i = 0; i < 6; ++i) {
+    yp6[i] = y[kPos6[i]];
+    for (int j = 0; j < 6; ++j) {
+      S_p6(i, j) = S_eval(kPos6[i], kPos6[j]);
+    }
+  }
+  S_p6 = 0.5 * (S_p6 + S_p6.transpose()).eval();
+  Eigen::LDLT<Eigen::Matrix<double, 6, 6>> ldlt6(S_p6);
+  if (ldlt6.info() == Eigen::Success) {
+    const double nis_pos = std::max(0.0, yp6.dot(ldlt6.solve(yp6)));
+    const double yaw_b_nis = std::max(
+      (y[0] * y[0]) / std::max(S_eval(0, 0), 1e-12),
+      (y[4] * y[4]) / std::max(S_eval(4, 4), 1e-12));
+    e_pos = std::max(nis_pos / 6.0, yaw_b_nis);
+  }
+
+  const double ar = S_eval(3, 3);
+  const double br = S_eval(3, 7);
+  const double dr = S_eval(7, 7);
+  const double det_r = std::max(ar * dr - br * br, 1e-15);
+  const double r0 = y[3];
+  const double r1 = y[7];
+  e_rot = std::max(0.0, 0.5 * (dr * r0 * r0 - 2.0 * br * r0 * r1 + ar * r1 * r1) / det_r);
+}
+
+// 通道解耦非对称 EMA 过程噪声调制：
+//   稳态时收敛至 0.35x（显著抑制匀速/静止噪声）；
+//   单轴旋转能量 e_rot ~ χ²(1) 天然尾部更宽，起效死区设为 2.2（避免正常 PnP 抖动误抬升 q_w）；
+//   突发平动加速或陀螺变速时 1~2 帧快速拉升至最高 2.8x（两通道互不污染）。
+void update_adaptive_q(double e_pos, double e_rot, double & g_pos, double & g_rot)
+{
+  if (!std::isfinite(e_pos) || !std::isfinite(e_rot)) return;
+  const double tgt_pos = std::clamp(0.40 + (e_pos - 1.4) * 0.55, 0.40, 2.8);
+  const double tgt_rot = std::clamp(0.45 + (e_rot - 1.8) * 0.55, 0.45, 2.8);
+  const double ap = (tgt_pos > g_pos) ? 0.65 : 0.15;
+  const double ar = (tgt_rot > g_rot) ? 0.65 : 0.15;
+  g_pos = (1.0 - ap) * g_pos + ap * tgt_pos;
+  g_rot = (1.0 - ar) * g_rot + ar * tgt_rot;
+}
+
+double compute_gaussian_log_likelihood(
+  const Eigen::MatrixXd & S_lik, const Eigen::VectorXd & y, int m_vis, int max_m_vis)
+{
+  // 双板同现包含两倍独立几何约束（两板间瞬时基线），给予更高似然权重以加速半径锁定
+  const double ll_scale = (m_vis == 2) ? 0.75 : 0.5;
+  const double max_nis = (m_vis == 2) ? 70.0 : 35.0;
+  Eigen::MatrixXd S_sym = 0.5 * (S_lik + S_lik.transpose());
+  Eigen::LDLT<Eigen::MatrixXd> ldlt(S_sym);
+  if (ldlt.info() != Eigen::Success) {
+    return -0.5 * ll_scale * max_nis;
+  }
+
+  double nis = y.dot(ldlt.solve(y));
+  if (!std::isfinite(nis)) nis = max_nis;
+  const double eff_nis = std::clamp(nis, 0.0, max_nis);
+
+  double log_det = 0.0;
+  const auto d_vec = ldlt.vectorD();
+  for (Eigen::Index i = 0; i < d_vec.size(); ++i) {
+    if (d_vec[i] > 1e-18 && std::isfinite(d_vec[i])) {
+      log_det += std::log(d_vec[i]);
+    } else {
+      return -0.5 * ll_scale * max_nis;
+    }
+  }
+
+  const double m_z = static_cast<double>(y.size());
+  // 若同帧有其他子模型能同时解释两块板而当前模型拒收了其中一块，补上未解释板的惩罚
+  const double miss_penalty = (max_m_vis > m_vis) ? (35.0 * (max_m_vis - m_vis)) : 0.0;
+  return -0.5 * ll_scale * (m_z * std::log(2.0 * CV_PI) + eff_nis + log_det + miss_penalty);
+}
+
+Eigen::VectorXd z_subtract_4d(const Eigen::VectorXd & a, const Eigen::VectorXd & b)
+{
+  Eigen::VectorXd c = a - b;
+  c[0] = tools::limit_rad(c[0]);
+  c[1] = tools::limit_rad(c[1]);
+  c[3] = tools::limit_rad(c[3]);
+  return c;
+}
+
+Eigen::VectorXd z_subtract_8d(const Eigen::VectorXd & a, const Eigen::VectorXd & b)
+{
+  Eigen::VectorXd c = a - b;
+  c[0] = tools::limit_rad(c[0]);
+  c[1] = tools::limit_rad(c[1]);
+  c[3] = tools::limit_rad(c[3]);
+  c[4] = tools::limit_rad(c[4]);
+  c[5] = tools::limit_rad(c[5]);
+  c[7] = tools::limit_rad(c[7]);
+  return c;
+}
+
+// 抗 PnP 镜像翻支的装甲板槽位匹配代价（借鉴自 new_detect_test）：
+// 以 3D 横向空间偏差 e_lat（对距离自适应、不受 PnP 朝向翻支干扰）为主导，
+// 对朝向角误差 e_yaw 在 0.90 rad 处饱和截断，防止单帧 60°~120° 翻支把当前板错配到相邻槽位。
+double armor_match_cost(const Armor & armor, const Eigen::Vector4d & pred_xyza)
+{
+  const Eigen::Vector3d pred_ypd = tools::xyz2ypd(pred_xyza.head<3>());
+  const double d_eff = std::max(0.5 * (armor.ypd_in_world[2] + pred_ypd[2]), 0.4);
+  const double e_bear = std::abs(tools::limit_rad(armor.ypd_in_world[0] - pred_ypd[0]));
+  const double e_pit = std::abs(tools::limit_rad(armor.ypd_in_world[1] - pred_ypd[1]));
+  const double e_lat = d_eff * std::hypot(e_bear, e_pit);
+  const double e_rad = std::abs(armor.ypd_in_world[2] - pred_ypd[2]);
+  const double e_yaw = std::abs(tools::limit_rad(armor.ypr_in_world[0] - pred_xyza[3]));
+  return (e_lat / 0.08) + (e_rad / 0.35) + std::min(e_yaw, 0.90) / 0.35;
+}
+
 }  // namespace
 
 Target::Target(
@@ -83,6 +328,9 @@ Target::Target(
     m.ekf = make_armor_ekf(armor, r, P0_dig);
     m.base_radius = r;
     m.weight = init_w;
+    m.g_pos = 1.0;
+    m.g_rot = 1.0;
+    m.geom_gamma = 1.0;
     m.last_id = 0;
     m.update_count = 0;
     m.jumped = false;
@@ -101,15 +349,7 @@ Target::Target(double x, double vyaw, double radius, double h) : armor_num_(4)
   Eigen::VectorXd x0{{x, 0, 0, 0, 0, 0, 0, vyaw, radius, 0, h}};
   Eigen::VectorXd P0_dig{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}};
   Eigen::MatrixXd P0 = P0_dig.asDiagonal();
-
-  // 防止夹角求和出现异常值
-  auto x_add = [](const Eigen::VectorXd & a, const Eigen::VectorXd & b) -> Eigen::VectorXd {
-    Eigen::VectorXd c = a + b;
-    c[6] = tools::limit_rad(c[6]);
-    return c;
-  };
-
-  ekf_ = tools::ExtendedKalmanFilter(x0, P0, x_add);  //初始化滤波器（预测量、预测量协方差）
+  ekf_ = tools::ExtendedKalmanFilter(x0, P0, ekf_x_add);
 }
 
 void Target::predict(std::chrono::steady_clock::time_point t)
@@ -143,60 +383,40 @@ void Target::predict(double dt)
   };
   // clang-format on
 
-  // Continuous White Noise Acceleration (CWNA) 模型：
-  // 单位时间累积速度方差 = q（与帧率 dt 无关），避免换相机/帧率波动导致滤波器性能漂移。
-  // 同时将竖直轴 q_z 从水平轴 q_xy 拆出：地面机器人水平机动强，但竖直方向几乎不加速，
-  // 独立收紧 q_z 可从源头抑制 vz 噪声尖峰。
-  double q_xy, q_z, q_w;
+  // Continuous White Noise Acceleration (CWNA) 模型，基准谱密度与帧率 dt 无关
+  double base_q_xy, base_q_z, base_q_w;
+  const bool fixed_kinematics = (name == ArmorName::outpost || name == ArmorName::base);
   if (name == ArmorName::outpost) {
-    q_xy = 0.2;   // 前哨站水平静止，仅留少量漂移余量
-    q_z = 0.05;   // 前哨站竖直静止
-    q_w = 0.02;   // 前哨站近似匀速旋转
+    base_q_xy = 0.2;
+    base_q_z = 0.05;
+    base_q_w = 0.02;
   } else {
-    q_xy = 8.0;   // 水平加速度谱密度 (m²/s³)，0.3s 内可跟上 ~3 m/s 急变向
-    q_z = 1.0;    // 竖直加速度谱密度 (m²/s³)，比水平小 8 倍，兼顾上下坡与抑抖
-    q_w = 3.0;    // 角加速度谱密度 (rad²/s³)，兼顾静止平滑与旋转启停响应
+    base_q_xy = 8.0;
+    base_q_z = 1.0;
+    base_q_w = 3.0;
   }
-  const double a = dt * dt * dt / 3.0;
-  const double b = dt * dt / 2.0;
-  const double c = dt;
-  // 预测过程噪声协方差
-  // clang-format off
-  Eigen::MatrixXd Q{
-    {a * q_xy, b * q_xy,        0,        0,       0,       0,       0,       0, 0, 0, 0},
-    {b * q_xy, c * q_xy,        0,        0,       0,       0,       0,       0, 0, 0, 0},
-    {       0,        0, a * q_xy, b * q_xy,       0,       0,       0,       0, 0, 0, 0},
-    {       0,        0, b * q_xy, c * q_xy,       0,       0,       0,       0, 0, 0, 0},
-    {       0,        0,        0,        0, a * q_z, b * q_z,       0,       0, 0, 0, 0},
-    {       0,        0,        0,        0, b * q_z, c * q_z,       0,       0, 0, 0, 0},
-    {       0,        0,        0,        0,       0,       0, a * q_w, b * q_w, 0, 0, 0},
-    {       0,        0,        0,        0,       0,       0, b * q_w, c * q_w, 0, 0, 0},
-    {       0,        0,        0,        0,       0,       0,       0,       0, 0, 0, 0},
-    {       0,        0,        0,        0,       0,       0,       0,       0, 0, 0, 0},
-    {       0,        0,        0,        0,       0,       0,       0,       0, 0, 0, 0}
-  };
-  // clang-format on
 
-  // 防止夹角求和出现异常值
   auto f = [&](const Eigen::VectorXd & x) -> Eigen::VectorXd {
     Eigen::VectorXd x_prior = F * x;
     x_prior[6] = tools::limit_rad(x_prior[6]);
     return x_prior;
   };
 
-  // 前哨站转速特判
   if (models_.empty()) {
     if (this->convergened() && this->name == ArmorName::outpost && std::abs(this->ekf_.x[7]) > 2)
       this->ekf_.x[7] = this->ekf_.x[7] > 0 ? 2.51 : -2.51;
 
-    ekf_.predict(F, Q, f);
+    const double q_xy = fixed_kinematics ? base_q_xy : (base_q_xy * g_pos_);
+    const double q_w = fixed_kinematics ? base_q_w : (base_q_w * g_rot_);
+    ekf_.predict(F, build_cwna_Q(dt, q_xy, base_q_z, q_w), f);
     ekf_.data["dt"] = dt;
     return;
   }
 
-  // 多半径 IMM：同步预测所有存活子模型，再合成当前融合状态
+  // 多半径 IMM：同步预测所有存活子模型（各子模型携带独立的通道自适应 g_pos / g_rot）
   for (auto & m : models_) {
     if (!m.alive) continue;
+    const Eigen::MatrixXd Q = build_cwna_Q(dt, base_q_xy * m.g_pos, base_q_z, base_q_w * m.g_rot);
     m.ekf.predict(F, Q, f);
     m.ekf.data["dt"] = dt;
   }
@@ -204,10 +424,22 @@ void Target::predict(double dt)
   ekf_.data["dt"] = dt;
 }
 
+bool Target::pass_assoc_gate(
+  const Eigen::VectorXd & x, const Armor & armor, int id, int update_count) const
+{
+  if (update_count <= 0) return true;
+  const Eigen::Vector3d pred_xyz = h_armor_xyz(x, id);
+  const Eigen::Vector3d pred_ypd = tools::xyz2ypd(pred_xyz);
+  const double yaw_err = std::abs(tools::limit_rad(armor.ypd_in_world[0] - pred_ypd[0]));
+  const double pitch_err = std::abs(tools::limit_rad(armor.ypd_in_world[1] - pred_ypd[1]));
+  const double pos_err = (armor.xyz_in_world - pred_xyz).norm();
+  return (yaw_err <= 0.35 && pitch_err <= 0.35 && pos_err <= 1.2);
+}
+
 int Target::match_armor_id(const Eigen::VectorXd & x, const Armor & armor) const
 {
-  int id = 0;  // 必须初始化：下面的循环在极端情况下可能一次都不赋值
-  double min_angle_error = 1e10;
+  int id = 0;
+  double min_cost = std::numeric_limits<double>::infinity();
   const std::vector<Eigen::Vector4d> xyza_list = armor_xyza_list_for(x);
 
   std::vector<std::pair<Eigen::Vector4d, int>> xyza_i_list;
@@ -219,107 +451,227 @@ int Target::match_armor_id(const Eigen::VectorXd & x, const Armor & armor) const
   std::sort(
     xyza_i_list.begin(), xyza_i_list.end(),
     [](const std::pair<Eigen::Vector4d, int> & a, const std::pair<Eigen::Vector4d, int> & b) {
-      Eigen::Vector3d ypd1 = tools::xyz2ypd(a.first.head(3));
-      Eigen::Vector3d ypd2 = tools::xyz2ypd(b.first.head(3));
-      return ypd1[2] < ypd2[2];
+      return a.first.head<3>().squaredNorm() < b.first.head<3>().squaredNorm();
     });
 
   // 取前 min(3, armor_num_) 个 distance 最小的装甲板
   const int candidate_num = std::min(3, static_cast<int>(xyza_i_list.size()));
   for (int i = 0; i < candidate_num; i++) {
-    const auto & xyza = xyza_i_list[i].first;
-    Eigen::Vector3d ypd = tools::xyz2ypd(xyza.head(3));
-    const double angle_error = std::abs(tools::limit_rad(armor.ypr_in_world[0] - xyza[3])) +
-                               std::abs(tools::limit_rad(armor.ypd_in_world[0] - ypd[0]));
-
-    if (angle_error < min_angle_error) {
+    const double cost = armor_match_cost(armor, xyza_i_list[i].first);
+    if (cost < min_cost) {
       id = xyza_i_list[i].second;
-      min_angle_error = angle_error;
+      min_cost = cost;
     }
   }
   return id;
 }
 
-bool Target::update_single_model(
-  RadiusModel & model, const Armor & armor, double & log_likelihood)
+std::array<int, 2> Target::match_two_armor_ids(
+  const Eigen::VectorXd & x, const Armor & a0, const Armor & a1) const
 {
-  constexpr double kMaxNisForLikelihood = 35.0;
-  constexpr double kLikelihoodScale = 0.5;  // 单帧对数似然温和阻尼，防止单帧 PnP 翻支瞬间打翻已锁定的权重
+  if (armor_num_ <= 1) return {0, 0};
+
+  const std::vector<Eigen::Vector4d> xyza_list = armor_xyza_list_for(x);
+  std::array<int, 2> best_ids = {0, 1 % armor_num_};
+  double best_cost = std::numeric_limits<double>::infinity();
+
+  for (int id0 = 0; id0 < armor_num_; ++id0) {
+    // 物理上同帧可见的两块板必定是相邻的不同槽位
+    std::array<int, 2> neighbors = {
+      (id0 + 1) % armor_num_, (id0 + armor_num_ - 1) % armor_num_};
+    const int n_cnt = (armor_num_ == 2) ? 1 : 2;
+    for (int k = 0; k < n_cnt; ++k) {
+      const int id1 = neighbors[k];
+      if (id1 == id0) continue;
+      const double c = armor_match_cost(a0, xyza_list[id0]) + armor_match_cost(a1, xyza_list[id1]);
+      if (c < best_cost) {
+        best_cost = c;
+        best_ids = {id0, id1};
+      }
+    }
+  }
+  return best_ids;
+}
+
+bool Target::update_single_model_batch(
+  RadiusModel & model, const std::vector<Armor> & armors,
+  const std::array<double, 2> & shared_yaw_scales, int max_m_vis, double & log_likelihood)
+{
   constexpr double kRadiusHalfSpan = 0.05;  // 每个子模型守住各自半径档位 ±5cm，防止塌陷重叠
+  const Eigen::VectorXd x_prior = model.ekf.x;
 
-  const int id = match_armor_id(model.ekf.x, armor);
-  const auto xyza_list = armor_xyza_list_for(model.ekf.x);
+  // 1. 解析当前子模型匹配的 1 板或 2 板，并执行关联门控
+  std::vector<const Armor *> used_armors;
+  std::vector<int> used_ids;
+  std::vector<int> used_src_idx;
+  used_armors.reserve(2);
+  used_ids.reserve(2);
+  used_src_idx.reserve(2);
 
-  // 关联门限：拦截明显离谱的误检或与该半径假设严重不符的观测
-  if (model.update_count > 0) {
-    const auto & matched_xyza = xyza_list[id];
-    const Eigen::Vector3d matched_ypd = tools::xyz2ypd(matched_xyza.head<3>());
-    const double yaw_err = std::abs(tools::limit_rad(armor.ypd_in_world[0] - matched_ypd[0]));
-    const double pitch_err = std::abs(tools::limit_rad(armor.ypd_in_world[1] - matched_ypd[1]));
-    const double pos_err = (armor.xyz_in_world - matched_xyza.head<3>()).norm();
-    if (yaw_err > 0.35 || pitch_err > 0.35 || pos_err > 1.2) {
-      log_likelihood = -0.5 * kLikelihoodScale * kMaxNisForLikelihood;
-      model.reject_streak++;
-      return false;
+  if (armors.size() >= 2 && armor_num_ >= 2) {
+    const auto ids = match_two_armor_ids(x_prior, armors[0], armors[1]);
+    const bool ok0 = pass_assoc_gate(x_prior, armors[0], ids[0], model.update_count);
+    const bool ok1 = pass_assoc_gate(x_prior, armors[1], ids[1], model.update_count);
+    if (ok0 && ok1) {
+      used_armors = {&armors[0], &armors[1]};
+      used_ids = {ids[0], ids[1]};
+      used_src_idx = {0, 1};
+    } else if (ok0) {
+      used_armors = {&armors[0]};
+      used_ids = {ids[0]};
+      used_src_idx = {0};
+    } else if (ok1) {
+      used_armors = {&armors[1]};
+      used_ids = {ids[1]};
+      used_src_idx = {1};
+    }
+  } else {
+    const int id0 = match_armor_id(x_prior, armors[0]);
+    if (pass_assoc_gate(x_prior, armors[0], id0, model.update_count)) {
+      used_armors = {&armors[0]};
+      used_ids = {id0};
+      used_src_idx = {0};
     }
   }
 
-  Eigen::MatrixXd H = h_jacobian(model.ekf.x, id);
-
-  const Eigen::VectorXd & ypd = armor.ypd_in_world;
-  const Eigen::VectorXd & ypr = armor.ypr_in_world;
-  const double dist = std::max(ypd[2], 0.5);
-  const double delta_angle = std::abs(tools::limit_rad(ypr[0] - ypd[0]));
-  const double cos_delta = std::max(std::cos(delta_angle), 0.3);
-  const double sigma_dist = 0.008 * dist * dist / cos_delta + 0.015;
-  const double sigma_angle = 0.05 + 0.015 * dist + 0.05 * delta_angle;
-  Eigen::VectorXd R_dig{{1e-4, 1e-4, sigma_dist * sigma_dist, sigma_angle * sigma_angle}};
-  Eigen::MatrixXd R = R_dig.asDiagonal();
-
-  auto h = [&](const Eigen::VectorXd & x) -> Eigen::Vector4d {
-    Eigen::VectorXd xyz = h_armor_xyz(x, id);
-    Eigen::VectorXd pred_ypd = tools::xyz2ypd(xyz);
-    const double angle = tools::limit_rad(x[6] + id * 2 * CV_PI / armor_num_);
-    return {pred_ypd[0], pred_ypd[1], pred_ypd[2], angle};
-  };
-
-  auto z_subtract = [](const Eigen::VectorXd & a, const Eigen::VectorXd & b) -> Eigen::VectorXd {
-    Eigen::VectorXd c = a - b;
-    c[0] = tools::limit_rad(c[0]);
-    c[1] = tools::limit_rad(c[1]);
-    c[3] = tools::limit_rad(c[3]);
-    return c;
-  };
-
-  Eigen::VectorXd z{{ypd[0], ypd[1], ypd[2], ypr[0]}};
-  model.ekf.data["z_yaw"] = z[0];
-  model.ekf.data["z_pitch"] = z[1];
-  model.ekf.data["z_dist"] = z[2];
-  model.ekf.data["z_angle"] = z[3];
-
-  // 防止「连续拒收死循环」同时防住单帧极端翻支：
-  //   - 首帧大残差（reject_streak == 0）：由 nis_gate=25 严格拦截（挡住单帧 PnP 翻支/野值，包括误跳槽位）；
-  //   - 若已连续被拒收（reject_streak >= 1），说明真实目标确已偏离预测，
-  //     改用 Robust R 软吸收（R *= 4.0 且门限放宽至 60），把状态温和拉回，杜绝连续 15 帧饿死成 lost。
-  const bool soft_recover = (model.reject_streak >= 1);
-  if (soft_recover) {
-    R *= 4.0;
+  if (used_armors.empty()) {
+    const double max_nis = (max_m_vis == 2) ? 55.0 : 35.0;
+    log_likelihood = -0.5 * 0.5 * max_nis;
+    model.reject_streak++;
+    return false;
   }
-  const double nis_gate = (model.update_count >= 5) ? (soft_recover ? 60.0 : 25.0) : 0.0;
 
-  model.ekf.update(z, H, R, h, z_subtract, nis_gate);
+  const int m_vis = static_cast<int>(used_armors.size());
+  const int dim_z = 4 * m_vis;
 
-  const double raw_nis =
-    std::isfinite(model.ekf.last_nis) ? std::max(0.0, model.ekf.last_nis) : kMaxNisForLikelihood;
-  const double eff_nis = std::min(raw_nis, kMaxNisForLikelihood);
-  log_likelihood = -0.5 * kLikelihoodScale * (eff_nis + model.ekf.last_log_det_s);
+  // 2. 构建 4D 或 8D 联合观测向量、雅可比矩阵 H、基础噪声 R_base
+  Eigen::VectorXd z(dim_z);
+  Eigen::MatrixXd H(dim_z, x_prior.size());
+  Eigen::MatrixXd R_base = Eigen::MatrixXd::Zero(dim_z, dim_z);
+  double max_da = 0.0;
+  int primary_plate = 0;
+  double min_primary_da = 1e9;
+
+  for (int q = 0; q < m_vis; ++q) {
+    const Armor & a = *used_armors[q];
+    const int c0 = 4 * q;
+    z.segment<4>(c0) << a.ypd_in_world[0], a.ypd_in_world[1], a.ypd_in_world[2], a.ypr_in_world[0];
+    H.block(c0, 0, 4, x_prior.size()) = h_jacobian(x_prior, used_ids[q]);
+    R_base.block<4, 4>(c0, c0) = compute_base_R(a);
+
+    const double da = std::abs(tools::limit_rad(a.ypr_in_world[0] - a.ypd_in_world[0]));
+    if (da > max_da) max_da = da;
+    if (da < min_primary_da) {
+      min_primary_da = da;
+      primary_plate = q;
+    }
+  }
+
+  auto h_fn = [&](const Eigen::VectorXd & x) -> Eigen::VectorXd {
+    Eigen::VectorXd out(dim_z);
+    for (int q = 0; q < m_vis; ++q) {
+      const Eigen::Vector3d xyz = h_armor_xyz(x, used_ids[q]);
+      const Eigen::Vector3d pred_ypd = tools::xyz2ypd(xyz);
+      const double angle = tools::limit_rad(x[6] + used_ids[q] * 2.0 * CV_PI / armor_num_);
+      out.segment<4>(4 * q) << pred_ypd[0], pred_ypd[1], pred_ypd[2], angle;
+    }
+    return out;
+  };
+  auto z_sub_fn = (m_vis == 2) ? z_subtract_8d : z_subtract_4d;
+
+  const Eigen::VectorXd y_prior = z_sub_fn(z, h_fn(x_prior));
+  const Eigen::MatrixXd S_pred = H * model.ekf.P * H.transpose();
+
+  // 3. 分通道朝向翻支硬化 + S-scaled Huber 抗野值膨胀
+  Eigen::MatrixXd R_yaw = Eigen::MatrixXd::Zero(dim_z, dim_z);
+  Eigen::MatrixXd R_eff = Eigen::MatrixXd::Zero(dim_z, dim_z);
+  Eigen::MatrixXd R_lik = R_base;
+  bool any_yaw_hardened = false;
+
+  for (int q = 0; q < m_vis; ++q) {
+    const int c0 = 4 * q;
+    const Eigen::Matrix4d S_pred_q = S_pred.block<4, 4>(c0, c0);
+    const Eigen::Matrix4d R_base_q = R_base.block<4, 4>(c0, c0);
+    const Eigen::Vector4d y_q = y_prior.segment<4>(c0);
+
+    const HardenedPlateR hr = harden_plate_R(S_pred_q, R_base_q, y_q, model.update_count);
+    R_yaw.block<4, 4>(c0, c0) = hr.R_yaw;
+    R_eff.block<4, 4>(c0, c0) = hr.R_eff;
+    if (hr.yaw_hardened) any_yaw_hardened = true;
+
+    // 仅当所有子模型一致检测到该板发生真实 PnP 翻支时，才对 IMM 似然同步放宽朝向通道；
+    // 否则保持干净的 R_base，确保多半径似然拥有满额判别对比度。
+    const double shared_scale = shared_yaw_scales[used_src_idx[q]];
+    if (shared_scale > 1.0) {
+      const double s_yaw = std::max(S_pred_q(3, 3) + R_base_q(3, 3), 1e-12);
+      R_lik(c0 + 3, c0 + 3) = R_base_q(3, 3) + (shared_scale - 1.0) * s_yaw;
+    }
+  }
+
+  // 4. 基于 R_lik 计算 IMM 对数似然（在 Huber 膨胀前，避免削弱错误半径的惩罚）
+  const Eigen::MatrixXd S_lik = S_pred + R_lik;
+  log_likelihood = compute_gaussian_log_likelihood(S_lik, y_prior, m_vis, max_m_vis);
+
+  // 5. 通道解耦新息能量（用于自适应过程噪声 g_pos / g_rot 与软几何增益 gamma_g）
+  const Eigen::MatrixXd S_eval = 0.5 * (S_pred + R_yaw + (S_pred + R_yaw).transpose());
+  double e_pos = 1.0;
+  double e_rot = 1.0;
+  if (m_vis == 2) {
+    compute_channel_energies_8d(S_eval.topLeftCorner<8, 8>(), y_prior.head<8>(), e_pos, e_rot);
+  } else {
+    compute_channel_energies_4d(S_eval.topLeftCorner<4, 4>(), y_prior.head<4>(), e_pos, e_rot);
+  }
+
+  double nis_eval = 0.0;
+  {
+    Eigen::LDLT<Eigen::MatrixXd> ldlt_eval(S_eval);
+    if (ldlt_eval.info() == Eigen::Success) {
+      nis_eval = y_prior.dot(ldlt_eval.solve(y_prior));
+    } else {
+      nis_eval = 1e6;
+    }
+  }
+
+  // 6. 软几何增益阻尼 gamma_g（保护刚体几何 r, l, h）：
+  //   - 单板未切板前：gamma_g = 0（每个 IMM 半径档位坚守自身假设，杜绝单板塌陷）；
+  //   - 双板同现且新息干净：gamma_g = 1（几何强可观，快速锁定真实 r/l/h）；
+  //   - 单板大斜角 (>56°) / 朝向翻支 / 强机动高新息：gamma_g 冻结或压低，防止机动污染半径。
+  const double chi2_95 = (m_vis == 2) ? kChi2_8_95 : kChi2_4_95;
+  double gamma_g = 0.0;
+  if (m_vis >= 2) {
+    gamma_g = (max_da < kMaxGeomDaRad && nis_eval < chi2_95) ? 1.0 : 0.0;
+  } else if (model.jumped) {
+    if (max_da < kMaxGeomDaRad && nis_eval < chi2_95 && !any_yaw_hardened) {
+      const double maneuver = std::max(model.g_pos, model.g_rot);
+      gamma_g = (maneuver > 1.2) ? std::clamp(1.0 / (maneuver * maneuver), 0.1, 1.0) : 1.0;
+    }
+  }
+  model.geom_gamma = gamma_g;
+
+  // 记录主板原始观测，供离线标定与监控工具使用
+  const Armor & primary_armor = *used_armors[primary_plate];
+  model.ekf.data["z_yaw"] = primary_armor.ypd_in_world[0];
+  model.ekf.data["z_pitch"] = primary_armor.ypd_in_world[1];
+  model.ekf.data["z_dist"] = primary_armor.ypd_in_world[2];
+  model.ekf.data["z_angle"] = primary_armor.ypr_in_world[0];
+
+  // 已有分通道硬化 + S-scaled Huber 限幅，硬门控只拦截极端异常帧；
+  // 连续拒收时完全解除硬门控交由 Huber 软拉回，杜绝死锁饿死。
+  const bool soft_recover = (model.reject_streak >= 1);
+  const double hard_nis_gate =
+    (model.update_count >= 5 && !soft_recover) ? ((m_vis == 2) ? 180.0 : 120.0) : 0.0;
+
+  model.ekf.update(z, H, R_eff, h_fn, z_sub_fn, hard_nis_gate, gamma_g, &R_yaw);
 
   if (model.ekf.last_update_rejected) {
     model.reject_streak++;
     return false;
   }
-
   model.reject_streak = 0;
+
+  if (model.update_count >= 3) {
+    update_adaptive_q(e_pos, e_rot, model.g_pos, model.g_rot);
+  }
 
   // 半径软护栏：限制每个子模型在各自半径档位 ±5cm 内微调，保证多档网格完整覆盖 [0.13, 0.47]m
   const double r_min = std::max(0.12, model.base_radius - kRadiusHalfSpan);
@@ -334,8 +686,8 @@ bool Target::update_single_model(
     return false;
   }
 
-  if (id != 0) model.jumped = true;
-  model.last_id = id;
+  if (m_vis >= 2 || used_ids[primary_plate] != 0) model.jumped = true;
+  model.last_id = used_ids[primary_plate];
   model.update_count++;
   return true;
 }
@@ -369,6 +721,9 @@ void Target::fuse_models()
   ekf_.last_update_rejected = best.ekf.last_update_rejected;
   ekf_.data["imm_best_r"] = best.ekf.x[8];
   ekf_.data["imm_best_w"] = best.weight;
+  ekf_.data["g_pos"] = best.g_pos;
+  ekf_.data["g_rot"] = best.g_rot;
+  ekf_.data["geom_gamma"] = best.geom_gamma;
 
   // 3. 相位一致加权融合：仅融合与最优模型 0 号板角度差 < 30° 的存活模型，
   //    角度用圆周加权平均（atan2），既能平滑连续插值半径 r，又杜绝 90° 相位混叠鬼影。
@@ -399,10 +754,34 @@ void Target::fuse_models()
   ekf_.P = best.ekf.P;
 }
 
-bool Target::update(const Armor & armor)
+bool Target::update(const Armor & armor) { return update_batch({armor}); }
+
+bool Target::update_batch(const std::vector<Armor> & armors)
 {
+  if (armors.empty()) return false;
+
+  // 若同帧出现 >2 块同类装甲板（极罕见的误检或同号他车），按与当前预测槽位的最近距离精选前 2 块
+  std::vector<Armor> batch;
+  if (armors.size() <= 2) {
+    batch = armors;
+  } else {
+    const auto pred_xyza = armor_xyza_list();
+    std::vector<std::pair<double, size_t>> scored;
+    scored.reserve(armors.size());
+    for (size_t i = 0; i < armors.size(); ++i) {
+      double best_d = 1e9;
+      for (const auto & p : pred_xyza) {
+        best_d = std::min(best_d, (armors[i].xyz_in_world - p.head<3>()).norm());
+      }
+      scored.push_back({best_d, i});
+    }
+    std::sort(scored.begin(), scored.end());
+    batch.push_back(armors[scored[0].second]);
+    batch.push_back(armors[scored[1].second]);
+  }
+
   if (!models_.empty()) {
-    // 1. 统计存活模型，并对先验权重做弱马尔可夫扩散（防止早期单板噪声把真半径模型饿死）
+    // 1. 统计存活模型，并对先验权重做弱马尔可夫扩散
     std::vector<size_t> alive_indices;
     alive_indices.reserve(models_.size());
     for (size_t i = 0; i < models_.size(); ++i) {
@@ -415,7 +794,6 @@ bool Target::update(const Armor & armor)
     if (n_alive == 1) {
       prior_w[alive_indices[0]] = 1.0;
     } else {
-      // 敌车物理半径恒定：用极小遗忘率 0.3%/帧 保持已锁定的半径权重不回退，同时仍允许后续翻盘
       constexpr double kStayProb = 0.997;
       const double spread_prob = (1.0 - kStayProb) / static_cast<double>(n_alive - 1);
       double total_old = 0.0;
@@ -427,11 +805,65 @@ bool Target::update(const Armor & armor)
       }
     }
 
-    // 2. 并行用当前帧观测更新所有存活半径子模型
+    // 2. 跨模型预检：判断当前帧是否发生了“所有半径模型均认同的真实 PnP 朝向翻支”，
+    //    以及是否至少有一个子模型能同时接收两块板（统一 8D/4D 似然基准）
+    std::array<double, 2> min_nis_yaw = {1e9, 1e9};
+    std::array<double, 2> min_abs_ya = {1e9, 1e9};
+    std::array<bool, 2> has_eval = {false, false};
+    std::array<bool, 2> has_warm_eval = {false, false};
+    int max_m_vis = 1;
+
+    for (size_t idx : alive_indices) {
+      const auto & m = models_[idx];
+      const Eigen::VectorXd & x = m.ekf.x;
+      if (batch.size() >= 2 && armor_num_ >= 2) {
+        const auto ids = match_two_armor_ids(x, batch[0], batch[1]);
+        const bool ok0 = pass_assoc_gate(x, batch[0], ids[0], m.update_count);
+        const bool ok1 = pass_assoc_gate(x, batch[1], ids[1], m.update_count);
+        if (ok0 && ok1) max_m_vis = 2;
+        for (int q = 0; q < 2; ++q) {
+          if ((q == 0 && !ok0) || (q == 1 && !ok1)) continue;
+          const Eigen::MatrixXd Hq = h_jacobian(x, ids[q]);
+          const Eigen::Matrix4d Rq = compute_base_R(batch[q]);
+          const double pred_a = tools::limit_rad(x[6] + ids[q] * 2.0 * CV_PI / armor_num_);
+          const double ya = tools::limit_rad(batch[q].ypr_in_world[0] - pred_a);
+          const double s_yaw = std::max((Hq.row(3) * m.ekf.P * Hq.row(3).transpose())(0, 0) + Rq(3, 3), 1e-12);
+          min_nis_yaw[q] = std::min(min_nis_yaw[q], (ya * ya) / s_yaw);
+          min_abs_ya[q] = std::min(min_abs_ya[q], std::abs(ya));
+          has_eval[q] = true;
+          if (m.update_count > 4) has_warm_eval[q] = true;
+        }
+      } else {
+        const int id0 = match_armor_id(x, batch[0]);
+        if (pass_assoc_gate(x, batch[0], id0, m.update_count)) {
+          const Eigen::MatrixXd H0 = h_jacobian(x, id0);
+          const Eigen::Matrix4d R0 = compute_base_R(batch[0]);
+          const double pred_a = tools::limit_rad(x[6] + id0 * 2.0 * CV_PI / armor_num_);
+          const double ya = tools::limit_rad(batch[0].ypr_in_world[0] - pred_a);
+          const double s_yaw = std::max((H0.row(3) * m.ekf.P * H0.row(3).transpose())(0, 0) + R0(3, 3), 1e-12);
+          min_nis_yaw[0] = std::min(min_nis_yaw[0], (ya * ya) / s_yaw);
+          min_abs_ya[0] = std::min(min_abs_ya[0], std::abs(ya));
+          has_eval[0] = true;
+          if (m.update_count > 4) has_warm_eval[0] = true;
+        }
+      }
+    }
+
+    std::array<double, 2> shared_yaw_scales = {1.0, 1.0};
+    for (int q = 0; q < 2; ++q) {
+      if (!has_eval[q]) continue;
+      const double thresh = has_warm_eval[q] ? kYawNisThresh : 12.0;
+      if (min_nis_yaw[q] > thresh || min_abs_ya[q] > 0.75) {
+        const double f = std::max(min_nis_yaw[q] / thresh, min_abs_ya[q] / 0.30);
+        shared_yaw_scales[q] = std::min(f * f, 1e5);
+      }
+    }
+
+    // 3. 并行用当前帧联合观测更新所有存活半径子模型
     std::vector<double> log_ll(models_.size(), -1e9);
     bool any_accepted = false;
     for (size_t idx : alive_indices) {
-      if (update_single_model(models_[idx], armor, log_ll[idx])) {
+      if (update_single_model_batch(models_[idx], batch, shared_yaw_scales, max_m_vis, log_ll[idx])) {
         any_accepted = true;
       }
     }
@@ -439,7 +871,7 @@ bool Target::update(const Armor & armor)
     // 全部子模型均拒收（纯误检或离群脏帧），不更新权重
     if (!any_accepted) return false;
 
-    // 3. 对数域 Log-Sum-Exp 更新后验权重 + 最小存活概率保底
+    // 4. 对数域 Log-Sum-Exp 更新后验权重 + 最小存活概率保底
     constexpr double kMinWeight = 0.002;
     double max_log_post = -1e30;
     std::vector<double> log_post(models_.size(), -1e30);
@@ -481,94 +913,144 @@ bool Target::update(const Armor & armor)
     return true;
   }
 
-  // 单模型路径（前哨站 / 基地 / 平衡步兵 / single_armor_test）
-  const int id = match_armor_id(ekf_.x, armor);
-  const std::vector<Eigen::Vector4d> xyza_list = armor_xyza_list();
-
-  // 关联门限：拦截明显离谱的误检或同编号他车，避免单帧把 EKF 速度拽飞
-  if (update_count_ > 0) {
-    const auto & matched_xyza = xyza_list[id];
-    const Eigen::Vector3d matched_ypd = tools::xyz2ypd(matched_xyza.head<3>());
-    const double yaw_err = std::abs(tools::limit_rad(armor.ypd_in_world[0] - matched_ypd[0]));
-    const double pitch_err = std::abs(tools::limit_rad(armor.ypd_in_world[1] - matched_ypd[1]));
-    const double pos_err = (armor.xyz_in_world - matched_xyza.head<3>()).norm();
-    if (yaw_err > 0.35 || pitch_err > 0.35 || pos_err > 1.2) {
-      tools::logger()->debug(
-        "[Target] Reject outlier armor: yaw_err={:.3f}, pitch_err={:.3f}, pos_err={:.3f}",
-        yaw_err, pitch_err, pos_err);
-      return false;
+  // 单模型路径（前哨站 / 基地 / 平衡步兵 / single_armor_test）同样享受 8D 联合更新与分通道翻支保护
+  const Eigen::VectorXd x_prior = ekf_.x;
+  std::vector<const Armor *> used_armors;
+  std::vector<int> used_ids;
+  if (batch.size() >= 2 && armor_num_ >= 2) {
+    const auto ids = match_two_armor_ids(x_prior, batch[0], batch[1]);
+    const bool ok0 = pass_assoc_gate(x_prior, batch[0], ids[0], update_count_);
+    const bool ok1 = pass_assoc_gate(x_prior, batch[1], ids[1], update_count_);
+    if (ok0 && ok1) {
+      used_armors = {&batch[0], &batch[1]};
+      used_ids = {ids[0], ids[1]};
+    } else if (ok0) {
+      used_armors = {&batch[0]};
+      used_ids = {ids[0]};
+    } else if (ok1) {
+      used_armors = {&batch[1]};
+      used_ids = {ids[1]};
+    }
+  } else {
+    const int id0 = match_armor_id(x_prior, batch[0]);
+    if (pass_assoc_gate(x_prior, batch[0], id0, update_count_)) {
+      used_armors = {&batch[0]};
+      used_ids = {id0};
     }
   }
 
-  if (!update_ypda(armor, id)) return false;
-
-  if (id != 0) jumped = true;
-
-  if (id != last_id) {
-    is_switch_ = true;
-  } else {
-    is_switch_ = false;
+  if (used_armors.empty()) {
+    single_reject_streak_++;
+    return false;
   }
 
-  if (is_switch_) switch_count_++;
+  const int m_vis = static_cast<int>(used_armors.size());
+  const int dim_z = 4 * m_vis;
+  Eigen::VectorXd z(dim_z);
+  Eigen::MatrixXd H(dim_z, x_prior.size());
+  Eigen::MatrixXd R_base = Eigen::MatrixXd::Zero(dim_z, dim_z);
+  double max_da = 0.0;
+  int primary_plate = 0;
+  double min_primary_da = 1e9;
 
+  for (int q = 0; q < m_vis; ++q) {
+    const Armor & a = *used_armors[q];
+    const int c0 = 4 * q;
+    z.segment<4>(c0) << a.ypd_in_world[0], a.ypd_in_world[1], a.ypd_in_world[2], a.ypr_in_world[0];
+    H.block(c0, 0, 4, x_prior.size()) = h_jacobian(x_prior, used_ids[q]);
+    R_base.block<4, 4>(c0, c0) = compute_base_R(a);
+    const double da = std::abs(tools::limit_rad(a.ypr_in_world[0] - a.ypd_in_world[0]));
+    if (da > max_da) max_da = da;
+    if (da < min_primary_da) {
+      min_primary_da = da;
+      primary_plate = q;
+    }
+  }
+
+  auto h_fn = [&](const Eigen::VectorXd & x) -> Eigen::VectorXd {
+    Eigen::VectorXd out(dim_z);
+    for (int q = 0; q < m_vis; ++q) {
+      const Eigen::Vector3d xyz = h_armor_xyz(x, used_ids[q]);
+      const Eigen::Vector3d pred_ypd = tools::xyz2ypd(xyz);
+      const double angle = tools::limit_rad(x[6] + used_ids[q] * 2.0 * CV_PI / armor_num_);
+      out.segment<4>(4 * q) << pred_ypd[0], pred_ypd[1], pred_ypd[2], angle;
+    }
+    return out;
+  };
+  auto z_sub_fn = (m_vis == 2) ? z_subtract_8d : z_subtract_4d;
+
+  const Eigen::VectorXd y_prior = z_sub_fn(z, h_fn(x_prior));
+  const Eigen::MatrixXd S_pred = H * ekf_.P * H.transpose();
+  Eigen::MatrixXd R_yaw = Eigen::MatrixXd::Zero(dim_z, dim_z);
+  Eigen::MatrixXd R_eff = Eigen::MatrixXd::Zero(dim_z, dim_z);
+  bool any_yaw_hardened = false;
+
+  for (int q = 0; q < m_vis; ++q) {
+    const int c0 = 4 * q;
+    const HardenedPlateR hr = harden_plate_R(
+      S_pred.block<4, 4>(c0, c0), R_base.block<4, 4>(c0, c0), y_prior.segment<4>(c0), update_count_);
+    R_yaw.block<4, 4>(c0, c0) = hr.R_yaw;
+    R_eff.block<4, 4>(c0, c0) = hr.R_eff;
+    if (hr.yaw_hardened) any_yaw_hardened = true;
+  }
+
+  const Eigen::MatrixXd S_eval = 0.5 * (S_pred + R_yaw + (S_pred + R_yaw).transpose());
+  double e_pos = 1.0, e_rot = 1.0;
+  if (m_vis == 2) {
+    compute_channel_energies_8d(S_eval.topLeftCorner<8, 8>(), y_prior.head<8>(), e_pos, e_rot);
+  } else {
+    compute_channel_energies_4d(S_eval.topLeftCorner<4, 4>(), y_prior.head<4>(), e_pos, e_rot);
+  }
+
+  double nis_eval = 0.0;
+  {
+    Eigen::LDLT<Eigen::MatrixXd> ldlt_eval(S_eval);
+    nis_eval = (ldlt_eval.info() == Eigen::Success) ? y_prior.dot(ldlt_eval.solve(y_prior)) : 1e6;
+  }
+
+  const bool fixed_geom = (name == ArmorName::outpost || name == ArmorName::base || armor_num_ == 1);
+  const double chi2_95 = (m_vis == 2) ? kChi2_8_95 : kChi2_4_95;
+  double gamma_g = fixed_geom ? 0.0 : 1.0;
+  if (!fixed_geom) {
+    if (m_vis >= 2) {
+      gamma_g = (max_da < kMaxGeomDaRad && nis_eval < chi2_95) ? 1.0 : 0.0;
+    } else if (!jumped || max_da >= kMaxGeomDaRad || nis_eval >= chi2_95 || any_yaw_hardened) {
+      gamma_g = 0.0;
+    }
+  }
+
+  const Armor & primary_armor = *used_armors[primary_plate];
+  ekf_.data["z_yaw"] = primary_armor.ypd_in_world[0];
+  ekf_.data["z_pitch"] = primary_armor.ypd_in_world[1];
+  ekf_.data["z_dist"] = primary_armor.ypd_in_world[2];
+  ekf_.data["z_angle"] = primary_armor.ypr_in_world[0];
+
+  const bool soft_recover = (single_reject_streak_ >= 1);
+  const double hard_nis_gate =
+    (update_count_ >= 5 && !soft_recover) ? ((m_vis == 2) ? 180.0 : 120.0) : 0.0;
+  ekf_.update(z, H, R_eff, h_fn, z_sub_fn, hard_nis_gate, gamma_g, &R_yaw);
+
+  if (ekf_.last_update_rejected) {
+    single_reject_streak_++;
+    return false;
+  }
+  single_reject_streak_ = 0;
+
+  if (name != ArmorName::outpost && name != ArmorName::base && update_count_ >= 3) {
+    update_adaptive_q(e_pos, e_rot, g_pos_, g_rot_);
+  }
+  ekf_.data["g_pos"] = g_pos_;
+  ekf_.data["g_rot"] = g_rot_;
+  ekf_.data["geom_gamma"] = gamma_g;
+
+  const int id = used_ids[primary_plate];
+  if (m_vis >= 2 || id != 0) jumped = true;
+  is_switch_ = (id != last_id);
+  if (is_switch_) switch_count_++;
   last_id = id;
   update_count_++;
 
   return true;
-}
-
-bool Target::update_ypda(const Armor & armor, int id)
-{
-  //观测jacobi
-  Eigen::MatrixXd H = h_jacobian(ekf_.x, id);
-
-  // 随距离与装甲板倾角自适应的观测噪声方差 R：
-  //   - yaw/pitch：兼顾近距像素精度与动态云台 IMU/时间同步误差（σ=0.01 rad ≈ 0.57°）
-  //   - dist：单目 PnP 测距误差 σ_d ∝ d² / cos(δ)，2m 正对 σ≈0.047m，4m σ≈0.15~0.20m，6m σ≈0.3~0.4m
-  //   - angle：平面 PnP 转角噪声随距离与倾角增大，2m 正对 σ≈0.08rad(4.6°)，5m 斜视 σ≈0.18rad(10°)
-  const Eigen::VectorXd & ypd = armor.ypd_in_world;
-  const Eigen::VectorXd & ypr = armor.ypr_in_world;
-  const double dist = std::max(ypd[2], 0.5);
-  const double delta_angle = std::abs(tools::limit_rad(ypr[0] - ypd[0]));
-  const double cos_delta = std::max(std::cos(delta_angle), 0.3);
-  const double sigma_dist = 0.008 * dist * dist / cos_delta + 0.015;
-  const double sigma_angle = 0.05 + 0.015 * dist + 0.05 * delta_angle;
-  Eigen::VectorXd R_dig{{1e-4, 1e-4, sigma_dist * sigma_dist, sigma_angle * sigma_angle}};
-
-  //测量过程噪声偏差的方差
-  Eigen::MatrixXd R = R_dig.asDiagonal();
-
-  // 定义非线性转换函数h: x -> z
-  auto h = [&](const Eigen::VectorXd & x) -> Eigen::Vector4d {
-    Eigen::VectorXd xyz = h_armor_xyz(x, id);
-    Eigen::VectorXd ypd = tools::xyz2ypd(xyz);
-    auto angle = tools::limit_rad(x[6] + id * 2 * CV_PI / armor_num_);
-    return {ypd[0], ypd[1], ypd[2], angle};
-  };
-
-  // 防止夹角求差出现异常值
-  auto z_subtract = [](const Eigen::VectorXd & a, const Eigen::VectorXd & b) -> Eigen::VectorXd {
-    Eigen::VectorXd c = a - b;
-    c[0] = tools::limit_rad(c[0]);
-    c[1] = tools::limit_rad(c[1]);
-    c[3] = tools::limit_rad(c[3]);
-    return c;
-  };
-
-  Eigen::VectorXd z{{ypd[0], ypd[1], ypd[2], ypr[0]}};  //获得观测量
-
-  // 记录原始观测，供离线标定 R 使用
-  // 注意：这里必须是 z 本身，不能用 ekf_.x（已被滤波平滑，会低估噪声）
-  ekf_.data["z_yaw"] = z[0];
-  ekf_.data["z_pitch"] = z[1];
-  ekf_.data["z_dist"] = z[2];
-  ekf_.data["z_angle"] = z[3];
-
-  // 稳定跟踪后启用单帧 NIS 门控（χ²(4) 99.995% ≈ 25），拒收极度离群的脏观测
-  const double nis_gate = (update_count_ >= 5) ? 25.0 : 0.0;
-  ekf_.update(z, H, R, h, z_subtract, nis_gate);
-  return !ekf_.last_update_rejected;
 }
 
 Eigen::VectorXd Target::ekf_x() const { return ekf_.x; }
@@ -635,7 +1117,7 @@ bool Target::convergened()
     is_converged_ = true;
   }
 
-  //前哨站特殊判断
+  // 前哨站特殊判断
   if (this->name == ArmorName::outpost && update_count_ > 10 && !this->diverged()) {
     is_converged_ = true;
   }

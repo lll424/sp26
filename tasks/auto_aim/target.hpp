@@ -2,6 +2,7 @@
 #define AUTO_AIM__TARGET_HPP
 
 #include <Eigen/Dense>
+#include <array>
 #include <chrono>
 #include <optional>
 #include <queue>
@@ -35,6 +36,7 @@ public:
   void predict(std::chrono::steady_clock::time_point t);
   void predict(double dt);
   bool update(const Armor & armor);
+  bool update_batch(const std::vector<Armor> & armors);
 
   Eigen::VectorXd ekf_x() const;
   const tools::ExtendedKalmanFilter & ekf() const;
@@ -54,9 +56,12 @@ private:
     tools::ExtendedKalmanFilter ekf;
     double base_radius = 0.28;
     double weight = 1.0;
+    double g_pos = 1.0;       // 通道解耦平动过程噪声自适应倍率
+    double g_rot = 1.0;       // 通道解耦旋转过程噪声自适应倍率
+    double geom_gamma = 1.0;  // 最近一次更新使用的刚体几何增益阻尼系数
     int last_id = 0;
     int update_count = 0;
-    int reject_streak = 0;  // 连续被 nis_gate 拒收的次数，用于触发软吸收防死锁
+    int reject_streak = 0;  // 连续被拒收的次数，用于触发软吸收防死锁
     bool jumped = false;
     bool alive = true;
   };
@@ -68,15 +73,23 @@ private:
   bool is_switch_, is_converged_;
 
   tools::ExtendedKalmanFilter ekf_;
+  double g_pos_ = 1.0;
+  double g_rot_ = 1.0;
+  int single_reject_streak_ = 0;
   std::vector<RadiusModel> models_;  // 非空时启用多半径 IMM（适配不同尺寸敌车）
   size_t best_model_idx_ = 0;
   std::chrono::steady_clock::time_point t_;
 
-  bool update_ypda(const Armor & armor, int id);  // yaw pitch distance angle
-  bool update_single_model(RadiusModel & model, const Armor & armor, double & log_likelihood);
+  bool update_single_model_batch(
+    RadiusModel & model, const std::vector<Armor> & armors,
+    const std::array<double, 2> & shared_yaw_scales, int max_m_vis, double & log_likelihood);
   void fuse_models();
   bool is_state_valid(const Eigen::VectorXd & x) const;
+  bool pass_assoc_gate(
+    const Eigen::VectorXd & x, const Armor & armor, int id, int update_count) const;
   int match_armor_id(const Eigen::VectorXd & x, const Armor & armor) const;
+  std::array<int, 2> match_two_armor_ids(
+    const Eigen::VectorXd & x, const Armor & a0, const Armor & a1) const;
   std::vector<Eigen::Vector4d> armor_xyza_list_for(const Eigen::VectorXd & x) const;
 
   Eigen::Vector3d h_armor_xyz(const Eigen::VectorXd & x, int id) const;

@@ -212,6 +212,10 @@ int main(int argc, char * argv[])
         data["imm_best_r"] = target.ekf().data.at("imm_best_r");
         data["imm_best_w"] = target.ekf().data.at("imm_best_w");
       }
+      if (target.ekf().data.count("g_pos")) {
+        data["g_pos"] = target.ekf().data.at("g_pos");
+        data["g_rot"] = target.ekf().data.at("g_rot");
+      }
     }
 
     // 云台响应情况

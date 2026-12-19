@@ -312,30 +312,19 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
 {
   target_.predict(t);
 
-  int found_count = 0;
-  double min_x = 1e10;  // 画面最左侧
-  for (const auto & armor : armors) {
-    if (armor.name != target_.name || armor.type != target_.armor_type) continue;
-    found_count++;
-    min_x = armor.center.x < min_x ? armor.center.x : min_x;
-  }
-
-  if (found_count == 0) return false;
-
-  int updated_count = 0;
+  // 同帧多块装甲板使用同一份预测先验求解 PnP，再以单步联合观测（4D/8D）送入滤波器
+  const auto pred_xyza = target_.armor_xyza_list();
+  std::vector<Armor> matched_armors;
+  matched_armors.reserve(2);
   for (auto & armor : armors) {
-    if (
-      armor.name != target_.name || armor.type != target_.armor_type
-      //  || armor.center.x != min_x
-    )
-      continue;
-
-    solver_.solve(armor, target_.armor_xyza_list());
-
-    if (target_.update(armor)) updated_count++;
+    if (armor.name != target_.name || armor.type != target_.armor_type) continue;
+    solver_.solve(armor, pred_xyza);
+    matched_armors.push_back(armor);
   }
 
-  return updated_count > 0;
+  if (matched_armors.empty()) return false;
+
+  return target_.update_batch(matched_armors);
 }
 
 }  // namespace auto_aim
