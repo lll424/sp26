@@ -102,6 +102,7 @@ private:
   mutable std::mutex rx_mutex_;
 
   std::unique_ptr<serial::Serial> serial_;
+  bool mock_mode_ = false;
   std::atomic<bool> running_{false};
   std::atomic<bool> startup_done_{false};
   std::thread rx_thread_;

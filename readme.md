@@ -158,22 +158,15 @@ xmake run auto_aim_test -s 100 -e 300
      --keys state,r,w,nis,frame_age_ms,gimbal_yaw,cmd_yaw,cmd_yaw_vel,gimbal_pitch,cmd_pitch
    ```
 
-### 3. 无电控硬件时的虚拟串口联调（仅接相机）
-`CBoard` 启动时会等待两帧云台反馈，没有实体电控时可用 `socat` 模拟串口（并将 YAML 的 `serial_port` 临时改为 `/dev/ttyUSB0`）：
-```bash
-# 终端 1：建立虚拟串口对
-sudo socat -d -d pty,raw,echo=0,link=/dev/ttyUSB0,mode=666 pty,raw,echo=0,link=/tmp/fake_mcu_tty,mode=666
+### 3. 仅接相机、不接电控的纯视觉运行（无需 `socat` 虚拟串口）
+`CBoard` 支持两种无电控直跑方式（视觉、IMM/EKF 预测、Aimer、重投影窗与 UDP 监控全部正常运行，云台姿态固定为 `0° / 0°`，跳过串口发送）：
+- **自动降级（推荐）**：在配置中开启 `allow_no_serial: true`（[mindvision_vm.yaml](configs/mindvision_vm.yaml) 已默认开启）——插着电控自动走真串口，拔掉电控直接运行同一条命令即可自动切入纯相机模式：
+  ```bash
+  xmake run mt_auto_aim_debug configs/mindvision_vm.yaml
+  ```
+- **强制离线模拟**：也可直接将配置中的 `serial_port` 设为 `"mock"`（或 `"none"`）。
 
-# 终端 2：以 100 Hz 发送静止云台反馈帧
-python3 -c 'import time
-with open("/tmp/fake_mcu_tty", "wb", buffering=0) as f:
-    while True:
-        f.write(b"0.0 0.0 *\n")
-        time.sleep(0.01)'
-
-# 终端 3：运行调试程序
-xmake run mt_auto_aim_debug configs/mindvision_vm.yaml
-```
+> 注意：真车上场实战时建议将 `allow_no_serial` 改回 `false`，避免串口线松脱时被静默降级。
 
 ---
 

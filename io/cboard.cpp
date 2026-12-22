@@ -26,8 +26,10 @@ CBoard::CBoard(const std::string & config_path)
   };
 
   // ----- 串口参数 -----
-  serial_port_ = tools::read<std::string>(yaml, "serial_port");
+  serial_port_ = yaml["serial_port"] ? yaml["serial_port"].as<std::string>() : "mock";
   serial_baud_ = yaml["serial_baud"] ? yaml["serial_baud"].as<int>() : 115200;
+  const bool allow_no_serial =
+    yaml["allow_no_serial"] ? yaml["allow_no_serial"].as<bool>() : false;
 
   // ----- 弹速兜底（关键） -----
   // new_detect_test 风格的简易舵机云台只回传 yaw/pitch，没有裁判系统的弹速帧。
@@ -58,13 +60,35 @@ CBoard::CBoard(const std::string & config_path)
   pitch_kff_ = rd("pid_pitch_kff", 0.0);
   pitch_ff_max_ = rd("pid_pitch_ff_max", 3.0);
 
-  // ----- 打开串口（支持 TTL / USB CDC 虚拟串口如 /dev/ttyACM0） -----
+  // ----- 打开串口（支持 TTL / USB CDC 虚拟串口，也支持无电控纯相机模式） -----
   // 超时设 20ms：waitReadable() 有数据时微秒级立刻返回，无数据时 20ms 返回以便及时响应退出。
+  auto enter_mock_mode = [&](const std::string & reason) {
+    mock_mode_ = true;
+    {
+      std::lock_guard<std::mutex> lk(rx_mutex_);
+      rx_history_.push_back(
+        IMUData{Eigen::Quaterniond::Identity(), 0.0, 0.0, std::chrono::steady_clock::now()});
+    }
+    startup_done_.store(true, std::memory_order_release);
+    tools::logger()->warn(
+      "[Cboard] {} -> 纯相机无串口模式已启用（固定姿态 yaw=0°, pitch=0°, 仅运行视觉与预测，不发送串口指令；默认弹速 {:.2f} m/s）",
+      reason, bullet_speed.load());
+  };
+
+  if (serial_port_.empty() || serial_port_ == "mock" || serial_port_ == "none") {
+    enter_mock_mode("serial_port=" + (serial_port_.empty() ? std::string("\"\"") : serial_port_));
+    return;
+  }
+
   try {
     serial_ = std::make_unique<serial::Serial>(
       serial_port_, serial_baud_, serial::Timeout::simpleTimeout(20));
     serial_->flushInput();  // 清掉打开前内核缓冲里积压的历史旧帧
   } catch (const std::exception & e) {
+    if (allow_no_serial) {
+      enter_mock_mode("串口 " + serial_port_ + " 不可用 (" + e.what() + ")");
+      return;
+    }
     throw std::runtime_error("Cannot open serial port " + serial_port_ + ": " + e.what());
   }
 
@@ -324,6 +348,8 @@ double CBoard::PidAxis::step(
 
 void CBoard::send(Command command)
 {
+  if (mock_mode_ || !serial_ || !serial_->isOpen()) return;
+
   // sp26 的 command.yaw/pitch 是"世界系绝对目标角"（弧度，pitch 下正）。
   // 视觉侧做 PID：绝对目标角 - 电控反馈的当前角 = 误差，算出相对增量发给电控。
   // 电控只执行增量，不再做绝对角伺服（否则双环串联会震荡）。
