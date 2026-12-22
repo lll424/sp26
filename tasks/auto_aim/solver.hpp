@@ -34,10 +34,17 @@ public:
 private:
   cv::Mat camera_matrix_;
   cv::Mat distort_coeffs_;
+  double fx_ = 0.0, fy_ = 0.0, cx_ = 0.0, cy_ = 0.0;
+  double k1_ = 0.0, k2_ = 0.0, p1_ = 0.0, p2_ = 0.0, k3_ = 0.0;
   Eigen::Matrix3d R_gimbal2imubody_;
   Eigen::Matrix3d R_camera2gimbal_;
   Eigen::Vector3d t_camera2gimbal_;
   Eigen::Matrix3d R_gimbal2world_;
+
+  cv::Point2f project_point_fast(const Eigen::Vector3d & p_cam) const;
+  double reprojection_error_fast(
+    const Armor & armor, const Eigen::Matrix3d & R_world2cam, const Eigen::Vector3d & t_cam,
+    double half_w, double half_h, double sp, double cp, double yaw) const;
 
   void solve_pnp(Armor & armor) const;
 

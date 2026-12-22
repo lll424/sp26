@@ -37,6 +37,12 @@ MultiThreadDetector::MultiThreadDetector(const std::string & config_path, bool d
     .scale(255.0);
 
   model = ppp.build();
+  // GPU / MULTI / AUTO 启用内核编译缓存，避免每次重启程序重复花 ~8s 编译 OpenCL 内核
+  if (
+    device_.find("GPU") != std::string::npos || device_.find("AUTO") != std::string::npos ||
+    device_.find("MULTI") != std::string::npos) {
+    core_.set_property(ov::cache_dir("build/ov_cache"));
+  }
   // 异步多请求流水线应使用 THROUGHPUT（多流并行）：
   // 实测本机 6 核 CPU 上 THROUGHPUT 双流比 LATENCY 单流吞吐高 +17% 且多请求队列延迟更低
   compiled_model_ = core_.compile_model(

@@ -41,6 +41,17 @@ Solver::Solver(const std::string & config_path) : R_gimbal2world_(Eigen::Matrix3
   Eigen::Matrix<double, 1, 5> distort_coeffs(distort_coeffs_data.data());
   cv::eigen2cv(camera_matrix, camera_matrix_);
   cv::eigen2cv(distort_coeffs, distort_coeffs_);
+
+  // 缓存标量内参和 5 参数畸变系数，供 optimize_yaw / reproject_armor 零开销内联投影
+  fx_ = camera_matrix(0, 0);
+  fy_ = camera_matrix(1, 1);
+  cx_ = camera_matrix(0, 2);
+  cy_ = camera_matrix(1, 2);
+  k1_ = distort_coeffs_data.size() > 0 ? distort_coeffs_data[0] : 0.0;
+  k2_ = distort_coeffs_data.size() > 1 ? distort_coeffs_data[1] : 0.0;
+  p1_ = distort_coeffs_data.size() > 2 ? distort_coeffs_data[2] : 0.0;
+  p2_ = distort_coeffs_data.size() > 3 ? distort_coeffs_data[3] : 0.0;
+  k3_ = distort_coeffs_data.size() > 4 ? distort_coeffs_data[4] : 0.0;
 }
 
 Eigen::Matrix3d Solver::R_gimbal2world() const { return R_gimbal2world_; }
@@ -130,43 +141,69 @@ void Solver::solve(Armor & armor, const std::vector<Eigen::Vector4d> & predicted
   optimize_yaw(armor, yaw_prior);
 }
 
+cv::Point2f Solver::project_point_fast(const Eigen::Vector3d & p_cam) const
+{
+  // 与 OpenCV cv::projectPoints 完全等价的 5 参数 Brown-Conrady 针孔+畸变投影，
+  // 避免循环内 157 次 eigen2cv + Rodrigues 正反转换 + cv::Mat 堆分配
+  const double inv_z = (std::abs(p_cam.z()) > 1e-9) ? (1.0 / p_cam.z()) : 0.0;
+  const double x = p_cam.x() * inv_z;
+  const double y = p_cam.y() * inv_z;
+  const double x2 = x * x;
+  const double y2 = y * y;
+  const double xy = x * y;
+  const double r2 = x2 + y2;
+  const double radial = 1.0 + r2 * (k1_ + r2 * (k2_ + r2 * k3_));
+  const double xd = x * radial + 2.0 * p1_ * xy + p2_ * (r2 + 2.0 * x2);
+  const double yd = y * radial + p1_ * (r2 + 2.0 * y2) + 2.0 * p2_ * xy;
+  return cv::Point2f(static_cast<float>(fx_ * xd + cx_), static_cast<float>(fy_ * yd + cy_));
+}
+
+double Solver::reprojection_error_fast(
+  const Armor & armor, const Eigen::Matrix3d & R_world2cam, const Eigen::Vector3d & t_cam,
+  double half_w, double half_h, double sp, double cp, double yaw) const
+{
+  const double sy = std::sin(yaw);
+  const double cy = std::cos(yaw);
+  // 装甲板 4 个角点 X_obj 均为 0，仅需 R_armor2world 第 2 列 (-sy, cy, 0) 与第 3 列 (cy*sp, sy*sp, cp)
+  const Eigen::Vector3d vy = R_world2cam * Eigen::Vector3d(-sy, cy, 0.0) * half_w;
+  const Eigen::Vector3d vz = R_world2cam * Eigen::Vector3d(cy * sp, sy * sp, cp) * half_h;
+
+  const cv::Point2f p0 = project_point_fast(t_cam + vy + vz);
+  const cv::Point2f p1 = project_point_fast(t_cam - vy + vz);
+  const cv::Point2f p2 = project_point_fast(t_cam - vy - vz);
+  const cv::Point2f p3 = project_point_fast(t_cam + vy - vz);
+
+  auto dist2d = [](const cv::Point2f & a, const cv::Point2f & b) -> double {
+    const double dx = static_cast<double>(a.x) - static_cast<double>(b.x);
+    const double dy = static_cast<double>(a.y) - static_cast<double>(b.y);
+    return std::hypot(dx, dy);
+  };
+  return dist2d(armor.points[0], p0) + dist2d(armor.points[1], p1) + dist2d(armor.points[2], p2) +
+         dist2d(armor.points[3], p3);
+}
+
 std::vector<cv::Point2f> Solver::reproject_armor(
   const Eigen::Vector3d & xyz_in_world, double yaw, ArmorType type, ArmorName name) const
 {
-  auto sin_yaw = std::sin(yaw);
-  auto cos_yaw = std::cos(yaw);
+  const double sy = std::sin(yaw);
+  const double cy = std::cos(yaw);
+  const double pitch = (name == ArmorName::outpost) ? -15.0 * CV_PI / 180.0 : 15.0 * CV_PI / 180.0;
+  const double sp = std::sin(pitch);
+  const double cp = std::cos(pitch);
+  const double half_w = (type == ArmorType::big) ? (BIG_ARMOR_WIDTH * 0.5) : (SMALL_ARMOR_WIDTH * 0.5);
+  const double half_h = LIGHTBAR_LENGTH * 0.5;
 
-  auto pitch = (name == ArmorName::outpost) ? -15.0 * CV_PI / 180.0 : 15.0 * CV_PI / 180.0;
-  auto sin_pitch = std::sin(pitch);
-  auto cos_pitch = std::cos(pitch);
+  const Eigen::Matrix3d R_world2cam = R_camera2gimbal_.transpose() * R_gimbal2world_.transpose();
+  const Eigen::Vector3d t_cam =
+    R_camera2gimbal_.transpose() * (R_gimbal2world_.transpose() * xyz_in_world - t_camera2gimbal_);
+  const Eigen::Vector3d vy = R_world2cam * Eigen::Vector3d(-sy, cy, 0.0) * half_w;
+  const Eigen::Vector3d vz = R_world2cam * Eigen::Vector3d(cy * sp, sy * sp, cp) * half_h;
 
-  // clang-format off
-  const Eigen::Matrix3d R_armor2world {
-    {cos_yaw * cos_pitch, -sin_yaw, cos_yaw * sin_pitch},
-    {sin_yaw * cos_pitch,  cos_yaw, sin_yaw * sin_pitch},
-    {         -sin_pitch,        0,           cos_pitch}
-  };
-  // clang-format on
-
-  // get R_armor2camera t_armor2camera
-  const Eigen::Vector3d & t_armor2world = xyz_in_world;
-  Eigen::Matrix3d R_armor2camera =
-    R_camera2gimbal_.transpose() * R_gimbal2world_.transpose() * R_armor2world;
-  Eigen::Vector3d t_armor2camera =
-    R_camera2gimbal_.transpose() * (R_gimbal2world_.transpose() * t_armor2world - t_camera2gimbal_);
-
-  // get rvec tvec
-  cv::Vec3d rvec;
-  cv::Mat R_armor2camera_cv;
-  cv::eigen2cv(R_armor2camera, R_armor2camera_cv);
-  cv::Rodrigues(R_armor2camera_cv, rvec);
-  cv::Vec3d tvec(t_armor2camera[0], t_armor2camera[1], t_armor2camera[2]);
-
-  // reproject
-  std::vector<cv::Point2f> image_points;
-  const auto & object_points = (type == ArmorType::big) ? BIG_ARMOR_POINTS : SMALL_ARMOR_POINTS;
-  cv::projectPoints(object_points, rvec, tvec, camera_matrix_, distort_coeffs_, image_points);
-  return image_points;
+  return {
+    project_point_fast(t_cam + vy + vz),
+    project_point_fast(t_cam - vy + vz),
+    project_point_fast(t_cam - vy - vz),
+    project_point_fast(t_cam + vy - vz)};
 }
 
 double Solver::oupost_reprojection_error(Armor armor, const double & pitch)
@@ -259,12 +296,24 @@ void Solver::optimize_yaw(Armor & armor, std::optional<double> yaw_prior) const
   constexpr double HYSTERESIS_PX = 1.5;  // 新解必须省这么多像素才允许换支
   // 判据用"平均每点像素误差"，所以这个阈值不随装甲板大小漂移
 
+  // 预计算循环不变量：R_world2cam / t_cam / 装甲板半宽半高与 pitch 三角函数只需算 1 次
+  const Eigen::Matrix3d R_world2cam = R_camera2gimbal_.transpose() * R_gimbal2world_.transpose();
+  const Eigen::Vector3d t_cam = R_camera2gimbal_.transpose() *
+                                (R_gimbal2world_.transpose() * armor.xyz_in_world - t_camera2gimbal_);
+  const double half_w =
+    (armor.type == ArmorType::big) ? (BIG_ARMOR_WIDTH * 0.5) : (SMALL_ARMOR_WIDTH * 0.5);
+  const double half_h = LIGHTBAR_LENGTH * 0.5;
+  const double pitch =
+    (armor.name == ArmorName::outpost) ? -15.0 * CV_PI / 180.0 : 15.0 * CV_PI / 180.0;
+  const double sp = std::sin(pitch);
+  const double cp = std::cos(pitch);
+
   auto min_error = 1e10;
   auto best_yaw = armor.ypr_in_world[0];
 
   for (int i = 0; i < SEARCH_RANGE; i++) {
     double yaw = tools::limit_rad(yaw0 + i * CV_PI / 180.0);
-    auto error = armor_reprojection_error(armor, yaw, (i - SEARCH_RANGE / 2) * CV_PI / 180.0);
+    auto error = reprojection_error_fast(armor, R_world2cam, t_cam, half_w, half_h, sp, cp, yaw);
 
     if (error < min_error) {
       min_error = error;
@@ -284,7 +333,8 @@ void Solver::optimize_yaw(Armor & armor, std::optional<double> yaw_prior) const
       constexpr int NEAR_RANGE = 8;  // degree
       for (int i = -NEAR_RANGE; i <= NEAR_RANGE; i++) {
         double yaw = tools::limit_rad(prior + i * CV_PI / 180.0);
-        auto error = armor_reprojection_error(armor, yaw, tools::limit_rad(yaw - gimbal_ypr[0]));
+        auto error =
+          reprojection_error_fast(armor, R_world2cam, t_cam, half_w, half_h, sp, cp, yaw);
         if (error < near_min_error) {
           near_min_error = error;
           near_yaw = yaw;
