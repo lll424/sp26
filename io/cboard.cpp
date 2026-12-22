@@ -79,7 +79,7 @@ CBoard::CBoard(const std::string & config_path)
   startup_done_.store(true, std::memory_order_release);
   tools::logger()->info(
     "[Cboard] Opened. {} @ {}, default bullet speed {:.2f} m/s", serial_port_, serial_baud_,
-    bullet_speed);
+    bullet_speed.load());
 }
 
 CBoard::~CBoard()
@@ -254,9 +254,10 @@ CBoard::IMUData CBoard::latest_feedback() const
 
 double CBoard::wrap_deg_180(double deg)
 {
-  while (deg > 180.0) deg -= 360.0;
-  while (deg <= -180.0) deg += 360.0;
-  return deg;
+  if (!std::isfinite(deg)) return 0.0;
+  double r = std::remainder(deg, 360.0);
+  if (r <= -180.0) r += 360.0;
+  return r;
 }
 
 void CBoard::PidAxis::reset()

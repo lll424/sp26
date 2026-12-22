@@ -10,8 +10,8 @@
 
 namespace auto_aim
 {
-YOLOV5::YOLOV5(const std::string & config_path, bool debug)
-: debug_(debug), detector_(config_path, false)
+YOLOV5::YOLOV5(const std::string & config_path, bool debug, bool init_model)
+: debug_(debug), detector_(config_path, false, false)
 {
   auto yaml = YAML::LoadFile(config_path);
 
@@ -19,6 +19,11 @@ YOLOV5::YOLOV5(const std::string & config_path, bool debug)
   device_ = yaml["device"].as<std::string>();
   binary_threshold_ = yaml["threshold"].as<double>();
   min_confidence_ = yaml["min_confidence"].as<double>();
+  // 保持 YOLOV5 原标定前置门限 0.7（防止 min_confidence=0.6 把模糊大斜角低分框引入 EKF）；
+  // 如确需自定义前置门限，可在 YAML 中显式配置 yolo_score_threshold
+  if (yaml["yolo_score_threshold"]) {
+    score_threshold_ = std::clamp(yaml["yolo_score_threshold"].as<float>(), 0.05f, 0.99f);
+  }
   int x = 0, y = 0, width = 0, height = 0;
   x = yaml["roi"]["x"].as<int>();
   y = yaml["roi"]["y"].as<int>();
@@ -30,7 +35,8 @@ YOLOV5::YOLOV5(const std::string & config_path, bool debug)
   offset_ = cv::Point2f(x, y);
 
   save_path_ = "imgs";
-  std::filesystem::create_directory(save_path_);
+  if (!init_model) return;
+
   auto model = core_.read_model(model_path_);
   ov::preprocess::PrePostProcessor ppp(model);
   auto & input = ppp.input();
@@ -48,10 +54,11 @@ YOLOV5::YOLOV5(const std::string & config_path, bool debug)
     .convert_color(ov::preprocess::ColorFormat::RGB)
     .scale(255.0);
 
-  // TODO: ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY)
   model = ppp.build();
   compiled_model_ = core_.compile_model(
     model, device_, ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));
+  infer_request_ = compiled_model_.create_infer_request();
+  model_inited_ = true;
 }
 
 std::list<Armor> YOLOV5::detect(const cv::Mat & raw_img, int frame_count)
@@ -61,15 +68,19 @@ std::list<Armor> YOLOV5::detect(const cv::Mat & raw_img, int frame_count)
     return std::list<Armor>();
   }
 
+  if (!model_inited_) {
+    tools::logger()->error("[YOLOV5] detect() called on postprocess-only instance!");
+    return {};
+  }
   cv::Mat bgr_img;
   if (use_roi_) {
     if (roi_.width == -1) {  // -1 表示该维度不裁切
-      roi_.width = raw_img.cols;
+      roi_.width = raw_img.cols - roi_.x;
     }
     if (roi_.height == -1) {  // -1 表示该维度不裁切
-      roi_.height = raw_img.rows;
+      roi_.height = raw_img.rows - roi_.y;
     }
-    bgr_img = raw_img(roi_);
+    bgr_img = raw_img(roi_ & cv::Rect(0, 0, raw_img.cols, raw_img.rows));
   } else {
     bgr_img = raw_img;
   }
@@ -80,19 +91,17 @@ std::list<Armor> YOLOV5::detect(const cv::Mat & raw_img, int frame_count)
   auto h = static_cast<int>(bgr_img.rows * scale);
   auto w = static_cast<int>(bgr_img.cols * scale);
 
-  // preproces
-  auto input = cv::Mat(640, 640, CV_8UC3, cv::Scalar(0, 0, 0));
-  auto roi = cv::Rect(0, 0, w, h);
-  cv::resize(bgr_img, input(roi), {w, h});
-  ov::Tensor input_tensor(ov::element::u8, {1, 640, 640, 3}, input.data);
+  // 直接写入复用的 InferRequest 输入张量，避免每帧分配 1.23MB 与重建 InferRequest
+  auto input_tensor = infer_request_.get_input_tensor();
+  cv::Mat input(640, 640, CV_8UC3, input_tensor.data<uint8_t>());
+  cv::resize(bgr_img, input(cv::Rect(0, 0, w, h)), {w, h});
+  if (h < 640) input(cv::Rect(0, h, 640, 640 - h)).setTo(0);
+  if (w < 640) input(cv::Rect(w, 0, 640 - w, h)).setTo(0);
 
-  // infer
-  auto infer_request = compiled_model_.create_infer_request();
-  infer_request.set_input_tensor(input_tensor);
-  infer_request.infer();
+  infer_request_.infer();
 
   // postprocess
-  auto output_tensor = infer_request.get_output_tensor();
+  auto output_tensor = infer_request_.get_output_tensor();
   auto output_shape = output_tensor.get_shape();
   cv::Mat output(output_shape[1], output_shape[2], CV_32F, output_tensor.data());
 
@@ -107,9 +116,13 @@ std::list<Armor> YOLOV5::parse(
   std::vector<float> confidences;
   std::vector<cv::Rect> boxes;
   std::vector<std::vector<cv::Point2f>> armors_key_points;
+  // 先在 logit 空间粗筛，跳过 99.9%+ 候选行的 std::exp() 计算
+  const float logit_thresh =
+    static_cast<float>(std::log(score_threshold_ / (1.0 - score_threshold_)));
   for (int r = 0; r < output.rows; r++) {
-    double score = output.at<float>(r, 8);
-    score = sigmoid(score);
+    const float raw_score = output.at<float>(r, 8);
+    if (raw_score < logit_thresh) continue;
+    double score = sigmoid(raw_score);
 
     if (score < score_threshold_) continue;
 
@@ -169,7 +182,6 @@ std::list<Armor> YOLOV5::parse(
     }
   }
 
-  tmp_img_ = bgr_img;
   for (auto it = armors.begin(); it != armors.end();) {
     if (!check_name(*it)) {
       it = armors.erase(it);

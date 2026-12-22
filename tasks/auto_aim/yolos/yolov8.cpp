@@ -14,8 +14,8 @@
 
 namespace auto_aim
 {
-YOLOV8::YOLOV8(const std::string & config_path, bool debug)
-: classifier_(config_path), detector_(config_path), debug_(debug)
+YOLOV8::YOLOV8(const std::string & config_path, bool debug, bool init_model)
+: classifier_(config_path), detector_(config_path, false, false), debug_(debug)
 {
   auto yaml = YAML::LoadFile(config_path);
 
@@ -33,7 +33,7 @@ YOLOV8::YOLOV8(const std::string & config_path, bool debug)
   offset_ = cv::Point2f(x, y);
 
   save_path_ = "imgs";
-  std::filesystem::create_directory(save_path_);
+  if (!init_model) return;
 
   auto model = core_.read_model(model_path_);
   ov::preprocess::PrePostProcessor ppp(model);

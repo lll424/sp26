@@ -41,6 +41,9 @@ public:
   Eigen::VectorXd ekf_x() const;
   const tools::ExtendedKalmanFilter & ekf() const;
   std::vector<Eigen::Vector4d> armor_xyza_list() const;
+  int armor_num() const { return armor_num_; }
+  std::chrono::steady_clock::time_point last_time() const { return t_; }
+  bool is_converged() const { return is_converged_; }
 
   bool diverged() const;
 

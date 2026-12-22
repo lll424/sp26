@@ -35,9 +35,14 @@ Aimer::Aimer(const std::string & config_path)
 }
 
 io::Command Aimer::aim(
-  std::list<Target> targets, std::chrono::steady_clock::time_point timestamp, double bullet_speed,
-  bool to_now)
+  const std::list<Target> & targets, std::chrono::steady_clock::time_point timestamp,
+  double bullet_speed, bool to_now)
 {
+  auto publish_debug = [&](const AimPoint & ap) {
+    std::lock_guard<std::mutex> lk(debug_mtx_);
+    debug_aim_point = ap;
+  };
+
   if (targets.empty()) {
     // 丢目标时清空跨帧滤波与限幅记忆，避免重新锁定新目标时继承旧高度/旧角度拖慢跟手
     has_z_lp_ = false;
@@ -47,9 +52,10 @@ io::Command Aimer::aim(
     lock_id_ = -1;
     vz_filtered_ = 0.0;
     has_last_cmd_ = false;
+    publish_debug(AimPoint{});
     return {false, false, 0, 0};
   }
-  auto target = targets.front();
+  const Target & target = targets.front();
 
   // 高度锚点：在【任何 predict 之前】给 EKF 状态拍个快照（2026-11-21）
   // 为什么不用 predict 出来的 z：那一步是 z += vz*dt，而 vz 的观测噪声
@@ -148,33 +154,49 @@ io::Command Aimer::aim(
     ap.xyza[2] = z_use + (use_h ? h_anchor : 0.0) + z_lead;
   };
 
-  auto ekf = target.ekf();
+  const int armor_num = std::max(1, target.armor_num());
+  const bool target_jumped = target.jumped;
+  const ArmorName target_name = target.name;
+  const bool target_converged = target.is_converged();
+  const auto target_t = target.last_time();
+
   double delay_time =
-    std::abs(target.ekf_x()[7]) > decision_speed_ ? high_speed_delay_time_ : low_speed_delay_time_;
+    std::abs(ekf_x_before[7]) > decision_speed_ ? high_speed_delay_time_ : low_speed_delay_time_;
 
   if (bullet_speed < 14) bullet_speed = 23;
 
-  // 考虑detecor和tracker所消耗的时间，此外假设aimer的用时可忽略不计
+  // 考虑 detector 和 tracker 所消耗的时间，此外假设 aimer 的用时可忽略不计
   auto future = timestamp;
   if (to_now) {
-    double dt;
-    dt = tools::delta_time(std::chrono::steady_clock::now(), timestamp) + delay_time;
-    future += std::chrono::microseconds(int(dt * 1e6));
-    target.predict(future);
+    const double dt = tools::delta_time(std::chrono::steady_clock::now(), timestamp) + delay_time;
+    future += std::chrono::microseconds(static_cast<long long>(dt * 1e6));
+  } else {
+    const double dt = 0.005 + delay_time;  // detector-aimer 耗时 0.005 + 发弹延时
+    future += std::chrono::microseconds(static_cast<long long>(dt * 1e6));
   }
 
-  else {
-    auto dt = 0.005 + delay_time;  //detector-aimer耗时0.005+发弹延时0.1
-    // tools::logger()->info("dt is {:.4f} second", dt);
-    future += std::chrono::microseconds(int(dt * 1e6));
-    target.predict(future);
-  }
+  // 零拷贝 11 维线性外推：弹道迭代只用融合状态向量 x，无需拷贝含 6 个 EKF 的整套 Target 对象
+  const double base_dt = std::max(0.0, tools::delta_time(future, target_t));
+  auto predict_state = [&](double dt_s) -> Eigen::VectorXd {
+    Eigen::VectorXd x = ekf_x_before;
+    if (target_converged && target_name == ArmorName::outpost && std::abs(x[7]) > 2.0) {
+      x[7] = (x[7] > 0.0) ? 2.51 : -2.51;
+    }
+    if (dt_s > 0.0) {
+      x[0] += x[1] * dt_s;
+      x[2] += x[3] * dt_s;
+      x[4] += x[5] * dt_s;
+      x[6] = tools::limit_rad(x[6] + x[7] * dt_s);
+    }
+    return x;
+  };
 
-  auto aim_point0 = choose_aim_point(target);
+  const Eigen::VectorXd x_future = predict_state(base_dt);
+  AimPoint aim_point0 =
+    choose_aim_point_state(x_future, armor_num, target_jumped, target_name, /*commit_state=*/false);
   restore_z(aim_point0, 0.0);  // 首帧还没有飞时长，先不加垂直提前量
-  debug_aim_point = aim_point0;
   if (!aim_point0.valid) {
-    // tools::logger()->debug("Invalid aim_point0.");
+    publish_debug(aim_point0);
     return {false, false, 0, 0};
   }
 
@@ -186,58 +208,59 @@ io::Command Aimer::aim(
   if (trajectory0.unsolvable) {
     tools::logger()->debug(
       "[Aimer] Unsolvable trajectory0: {:.2f} {:.2f} {:.2f}", bullet_speed, d0, xyz0[2]);
-    debug_aim_point.valid = false;
+    aim_point0.valid = false;
+    publish_debug(aim_point0);
     return {false, false, 0, 0};
   }
 
   // 迭代求解飞行时间 (最多10次，收敛条件：相邻两次fly_time差 <0.001)
-  bool converged = false;
   double prev_fly_time = trajectory0.fly_time;
   tools::Trajectory current_traj = trajectory0;
-  std::vector<Target> iteration_target(10, target);  // 创建10个目标副本用于迭代预测
-  int last_iter = -1;
+  AimPoint best_aim_point = aim_point0;
+  Eigen::VectorXd final_x = x_future;
 
   for (int iter = 0; iter < 10; ++iter) {
-    // 预测目标在 future + prev_fly_time 时刻的位置
-    auto predict_time = future + std::chrono::microseconds(static_cast<int>(prev_fly_time * 1e6));
-    iteration_target[iter].predict(predict_time);
-
-    // 计算瞄准点
-    auto aim_point = choose_aim_point(iteration_target[iter]);
+    // 预测目标在 future + prev_fly_time 时刻的位置（纯 11D 向量外推，零堆分配）
+    const Eigen::VectorXd x_iter = predict_state(base_dt + prev_fly_time);
+    AimPoint aim_point =
+      choose_aim_point_state(x_iter, armor_num, target_jumped, target_name, /*commit_state=*/false);
     restore_z(aim_point, prev_fly_time);
-    debug_aim_point = aim_point;
-    last_iter = iter;
     if (!aim_point.valid) {
+      publish_debug(aim_point);
       return {false, false, 0, 0};
     }
 
-    // 计算新弹道
     Eigen::Vector3d xyz = aim_point.xyza.head(3);
-
     double d = std::sqrt(xyz.x() * xyz.x() + xyz.y() * xyz.y());
-    // 枪口偏移修正，同上：h 以枪口为出发点
     current_traj = tools::Trajectory(bullet_speed, d, xyz.z() - muzzle_height_);
 
-    // 检查弹道是否可解
     if (current_traj.unsolvable) {
       tools::logger()->debug(
         "[Aimer] Unsolvable trajectory in iter {}: speed={:.2f}, d={:.2f}, z={:.2f}", iter + 1,
         bullet_speed, d, xyz.z());
-      debug_aim_point.valid = false;
+      aim_point.valid = false;
+      publish_debug(aim_point);
       return {false, false, 0, 0};
     }
 
-    // 检查收敛条件
+    best_aim_point = aim_point;
+    final_x = x_iter;
+
     if (std::abs(current_traj.fly_time - prev_fly_time) < 0.001) {
-      converged = true;
       break;
     }
     prev_fly_time = current_traj.fly_time;
   }
 
-  // 计算最终角度
-  Eigen::Vector3d final_xyz = debug_aim_point.xyza.head(3);
-  double yaw = std::atan2(final_xyz.y(), final_xyz.x()) + yaw_offset_;
+  // 收敛后只提交一次选板迟滞状态（lock_id_ / is_spin_mode_），避免迭代中途来回污染状态
+  best_aim_point =
+    choose_aim_point_state(final_x, armor_num, target_jumped, target_name, /*commit_state=*/true);
+  restore_z(best_aim_point, current_traj.fly_time);
+  publish_debug(best_aim_point);
+
+  // 计算最终角度（规范化到 [-π, π]）
+  Eigen::Vector3d final_xyz = best_aim_point.xyza.head(3);
+  double yaw = tools::limit_rad(std::atan2(final_xyz.y(), final_xyz.x()) + yaw_offset_);
   double pitch = -(current_traj.pitch + pitch_offset_);  //世界坐标系下pitch向上为负
 
   // 解析计算最终瞄准装甲板的世界系角速度（rad/s），用于速度前馈：
@@ -245,10 +268,9 @@ io::Command Aimer::aim(
   double yaw_vel = 0.0;
   double pitch_vel = 0.0;
   {
-    const Target & final_t = (last_iter >= 0) ? iteration_target[last_iter] : target;
-    const Eigen::VectorXd fx = final_t.ekf_x();
-    const double fa = debug_aim_point.xyza[3];
-    const bool use_l = (debug_aim_point.id == 1 || debug_aim_point.id == 3);
+    const Eigen::VectorXd & fx = final_x;
+    const double fa = best_aim_point.xyza[3];
+    const bool use_l = (armor_num == 4) && (best_aim_point.id == 1 || best_aim_point.id == 3);
     const double fr = use_l ? (fx[8] + fx[9]) : fx[8];
     // armor_x = xc - r cos(a), armor_y = yc - r sin(a) -> 导数如下
     const double vax = fx[1] + fr * fx[7] * std::sin(fa);
@@ -268,14 +290,12 @@ io::Command Aimer::aim(
   }
 
   // 输出限幅（2026-11-21 加）
-  // 上游偶发尖峰（EKF 预测被 vz 噪声推偏、迭代发散、跳板）会让 yaw/pitch
-  // 在一帧内跳十几度，直接发 CAN 就是云台暴冲。这里限制单次调用的最大变化量。
-  // 8°/次 × 90Hz = 720°/s，远超云台实际能力，正常跟踪完全不受影响；
-  // 只有真正的跳变会被削成几帧的平滑过渡。
   constexpr double MAX_STEP = 8.0 / 57.3;  // rad
   if (has_last_cmd_) {
     double dyaw = tools::limit_rad(yaw - last_yaw_);
-    if (std::abs(dyaw) > MAX_STEP) yaw = last_yaw_ + (dyaw > 0 ? MAX_STEP : -MAX_STEP);
+    if (std::abs(dyaw) > MAX_STEP) {
+      yaw = tools::limit_rad(last_yaw_ + (dyaw > 0 ? MAX_STEP : -MAX_STEP));
+    }
     double dpitch = pitch - last_pitch_;
     if (std::abs(dpitch) > MAX_STEP) pitch = last_pitch_ + (dpitch > 0 ? MAX_STEP : -MAX_STEP);
   }
@@ -287,8 +307,8 @@ io::Command Aimer::aim(
 }
 
 io::Command Aimer::aim(
-  std::list<Target> targets, std::chrono::steady_clock::time_point timestamp, double bullet_speed,
-  io::ShootMode shoot_mode, bool to_now)
+  const std::list<Target> & targets, std::chrono::steady_clock::time_point timestamp,
+  double bullet_speed, io::ShootMode shoot_mode, bool to_now)
 {
   double yaw_offset;
   if (shoot_mode == io::left_shoot && left_yaw_offset_.has_value()) {
@@ -300,39 +320,52 @@ io::Command Aimer::aim(
   }
 
   auto command = aim(targets, timestamp, bullet_speed, to_now);
-  command.yaw = command.yaw - yaw_offset_ + yaw_offset;
+  command.yaw = tools::limit_rad(command.yaw - yaw_offset_ + yaw_offset);
 
   return command;
 }
 
-AimPoint Aimer::choose_aim_point(const Target & target)
+AimPoint Aimer::choose_aim_point_state(
+  const Eigen::VectorXd & ekf_x, int armor_num, bool jumped, ArmorName name, bool commit_state)
 {
-  Eigen::VectorXd ekf_x = target.ekf_x();
-  std::vector<Eigen::Vector4d> armor_xyza_list = target.armor_xyza_list();
-  auto armor_num = armor_xyza_list.size();
+  std::vector<Eigen::Vector4d> armor_xyza_list;
+  armor_xyza_list.reserve(armor_num);
+  for (int i = 0; i < armor_num; ++i) {
+    const double angle = tools::limit_rad(ekf_x[6] + i * 2.0 * CV_PI / armor_num);
+    const bool use_lh = (armor_num == 4) && (i == 1 || i == 3);
+    const double r = use_lh ? (ekf_x[8] + ekf_x[9]) : ekf_x[8];
+    const double ax = ekf_x[0] - r * std::cos(angle);
+    const double ay = ekf_x[2] - r * std::sin(angle);
+    const double az = use_lh ? (ekf_x[4] + ekf_x[10]) : ekf_x[4];
+    armor_xyza_list.push_back({ax, ay, az, angle});
+  }
+
   // 如果装甲板未发生过跳变，则只有当前装甲板的位置已知
-  if (!target.jumped) return {true, armor_xyza_list[0], 0};
+  if (!jumped) return {true, armor_xyza_list[0], 0};
 
   // 整车旋转中心的球坐标yaw
   auto center_yaw = std::atan2(ekf_x[2], ekf_x[0]);
 
   // 如果delta_angle为0，则该装甲板中心和整车中心的连线在世界坐标系的xy平面过原点
   std::vector<double> delta_angle_list;
+  delta_angle_list.reserve(armor_num);
   for (int i = 0; i < armor_num; i++) {
     auto delta_angle = tools::limit_rad(armor_xyza_list[i][3] - center_yaw);
     delta_angle_list.emplace_back(delta_angle);
   }
 
   // 小陀螺模式迟滞判定：|w| > 2.0 进入，|w| < 1.2 退出，避免在 2.0 附近反复横跳
-  const double abs_w = std::abs(target.ekf_x()[7]);
-  if (target.name == ArmorName::outpost) {
-    is_spin_mode_ = true;
+  const double abs_w = std::abs(ekf_x[7]);
+  bool spin_mode = is_spin_mode_;
+  if (name == ArmorName::outpost) {
+    spin_mode = true;
   } else {
-    is_spin_mode_ = is_spin_mode_ ? (abs_w >= 1.2) : (abs_w > 2.0);
+    spin_mode = spin_mode ? (abs_w >= 1.2) : (abs_w > 2.0);
   }
+  if (commit_state) is_spin_mode_ = spin_mode;
 
   // 不考虑小陀螺
-  if (!is_spin_mode_) {
+  if (!spin_mode) {
     // 选择在可射击范围内的装甲板
     std::vector<int> id_list;
     for (int i = 0; i < armor_num; i++) {
@@ -348,21 +381,21 @@ AimPoint Aimer::choose_aim_point(const Target & target)
     // 锁定模式：防止在两个都呈45度的装甲板之间来回切换
     if (id_list.size() > 1) {
       int id0 = id_list[0], id1 = id_list[1];
-
-      // 未处于锁定模式时，选择delta_angle绝对值较小的装甲板，进入锁定模式
-      if (lock_id_ != id0 && lock_id_ != id1)
-        lock_id_ = (std::abs(delta_angle_list[id0]) < std::abs(delta_angle_list[id1])) ? id0 : id1;
-
-      return {true, armor_xyza_list[lock_id_], static_cast<int>(lock_id_)};
+      int cur_lock = static_cast<int>(lock_id_);
+      if (cur_lock != id0 && cur_lock != id1) {
+        cur_lock = (std::abs(delta_angle_list[id0]) < std::abs(delta_angle_list[id1])) ? id0 : id1;
+      }
+      if (commit_state) lock_id_ = cur_lock;
+      return {true, armor_xyza_list[cur_lock], cur_lock};
     }
 
     // 只有一个装甲板在可射击范围内时，退出锁定模式
-    lock_id_ = -1;
+    if (commit_state) lock_id_ = -1;
     return {true, armor_xyza_list[id_list[0]], id_list[0]};
   }
 
   double coming_angle, leaving_angle;
-  if (target.name == ArmorName::outpost) {
+  if (name == ArmorName::outpost) {
     coming_angle = 70 / 57.3;
     leaving_angle = 30 / 57.3;
   } else {

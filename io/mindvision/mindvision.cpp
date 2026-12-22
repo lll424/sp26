@@ -43,7 +43,8 @@ MindVision::MindVision(double exposure_ms, double gamma, const std::string & vid
 
 MindVision::~MindVision()
 {
-  quit_ = true;
+  quit_.store(true, std::memory_order_release);
+  queue_.close();
   if (daemon_thread_.joinable()) daemon_thread_.join();
   if (capture_thread_.joinable()) capture_thread_.join();
   close();
@@ -85,30 +86,29 @@ void MindVision::open()
 
   CameraPlay(handle_);
 
+  // 在启动取图线程前置 ok_=true，避免守护线程先醒来看到 ok_=false 直接 join() 导致启动死锁
+  ok_.store(true, std::memory_order_release);
+
   // 取图线程
   capture_thread_ = std::thread{[this] {
     tSdkFrameHead head;
     BYTE * raw;
 
-    ok_ = true;
-    while (!quit_) {
-      std::this_thread::sleep_for(1ms);
-
-      auto img = cv::Mat(height_, width_, CV_8UC3);
-
+    while (!quit_.load(std::memory_order_acquire)) {
       auto status = CameraGetImageBuffer(handle_, &head, &raw, 100);
       auto timestamp = std::chrono::steady_clock::now();
 
       if (status != CAMERA_STATUS_SUCCESS) {
         tools::logger()->warn("Camera dropped!");
-        ok_ = false;
+        ok_.store(false, std::memory_order_release);
         break;
       }
 
+      auto img = cv::Mat(height_, width_, CV_8UC3);
       CameraImageProcess(handle_, raw, img.data, &head);
       CameraReleaseImageBuffer(handle_, raw);
 
-      queue_.push({img, timestamp});
+      queue_.push(CameraData{std::move(img), timestamp});
     }
   }};
 
@@ -128,6 +128,7 @@ void MindVision::close()
 {
   if (handle_ == -1) return;
   CameraUnInit(handle_);
+  handle_ = -1;
 }
 
 void MindVision::set_vid_pid(const std::string & vid_pid)

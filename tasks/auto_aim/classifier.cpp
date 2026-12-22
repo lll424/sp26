@@ -7,11 +7,8 @@ namespace auto_aim
 Classifier::Classifier(const std::string & config_path)
 {
   auto yaml = YAML::LoadFile(config_path);
-  auto model = yaml["classify_model"].as<std::string>();
-  net_ = cv::dnn::readNetFromONNX(model);
-  auto ovmodel = core_.read_model(model);
-  compiled_model_ = core_.compile_model(
-    ovmodel, "AUTO", ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));
+  model_path_ = yaml["classify_model"].as<std::string>();
+  net_ = cv::dnn::readNetFromONNX(model_path_);
 }
 
 void Classifier::classify(Armor & armor)
@@ -87,6 +84,13 @@ void Classifier::ovclassify(Armor & armor)
   input.convertTo(input, CV_32F, 1.0 / 255.0);
 
   ov::Tensor input_tensor(ov::element::f32, {1, 1, 32, 32}, input.data);
+
+  if (!ov_inited_) {
+    auto ovmodel = core_.read_model(model_path_);
+    compiled_model_ = core_.compile_model(
+      ovmodel, "AUTO", ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));
+    ov_inited_ = true;
+  }
 
   ov::InferRequest infer_request = compiled_model_.create_infer_request();
   infer_request.set_input_tensor(input_tensor);

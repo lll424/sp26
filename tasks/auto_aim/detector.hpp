@@ -3,6 +3,7 @@
 
 #include <list>
 #include <opencv2/opencv.hpp>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -15,7 +16,7 @@ namespace auto_aim
 class Detector
 {
 public:
-  Detector(const std::string & config_path, bool debug = true);
+  Detector(const std::string & config_path, bool debug = true, bool use_classifier = true);
 
   std::list<Armor> detect(const cv::Mat & bgr_img, int frame_count = -1);
 
@@ -24,7 +25,7 @@ public:
   friend class YOLOV8;
 
 private:
-  Classifier classifier_;
+  std::optional<Classifier> classifier_;
 
   double threshold_;
   double max_angle_error_;

@@ -19,9 +19,11 @@ public:
   void ovclassify(Armor & armor);
 
 private:
+  std::string model_path_;
   cv::dnn::Net net_;
   ov::Core core_;
   ov::CompiledModel compiled_model_;
+  bool ov_inited_ = false;
 };
 
 }  // namespace auto_aim

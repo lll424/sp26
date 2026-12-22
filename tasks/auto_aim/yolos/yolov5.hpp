@@ -16,7 +16,7 @@ namespace auto_aim
 class YOLOV5 : public YOLOBase
 {
 public:
-  YOLOV5(const std::string & config_path, bool debug);
+  YOLOV5(const std::string & config_path, bool debug, bool init_model = true);
 
   std::list<Armor> detect(const cv::Mat & bgr_img, int frame_count) override;
 
@@ -30,11 +30,13 @@ private:
 
   const int class_num_ = 13;
   const float nms_threshold_ = 0.3;
-  const float score_threshold_ = 0.7;
+  float score_threshold_ = 0.7f;
   double min_confidence_, binary_threshold_;
 
   ov::Core core_;
   ov::CompiledModel compiled_model_;
+  ov::InferRequest infer_request_;
+  bool model_inited_ = false;
 
   cv::Rect roi_;
   cv::Point2f offset_;

@@ -1,5 +1,6 @@
 #include "math_tools.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <opencv2/core.hpp>  // CV_PI
 
@@ -7,9 +8,10 @@ namespace tools
 {
 double limit_rad(double angle)
 {
-  while (angle > CV_PI) angle -= 2 * CV_PI;
-  while (angle <= -CV_PI) angle += 2 * CV_PI;
-  return angle;
+  if (!std::isfinite(angle)) return 0.0;
+  double r = std::remainder(angle, 2.0 * CV_PI);
+  if (r <= -CV_PI) r += 2.0 * CV_PI;
+  return r;
 }
 
 Eigen::Vector3d eulers(Eigen::Quaterniond q, int axis0, int axis1, int axis2, bool extrinsic)
@@ -37,7 +39,8 @@ Eigen::Vector3d eulers(Eigen::Quaterniond q, int axis0, int axis1, int axis2, bo
 
   Eigen::Vector3d eulers;
   auto n2 = a * a + b * b + c * c + d * d;
-  eulers[1] = std::acos(2 * (a * a + b * b) / n2 - 1);
+  const double cos_arg = (n2 > 1e-18) ? std::clamp(2.0 * (a * a + b * b) / n2 - 1.0, -1.0, 1.0) : 1.0;
+  eulers[1] = std::acos(cos_arg);
 
   auto half_sum = std::atan2(b, a);
   auto half_diff = std::atan2(-d, c);
@@ -112,18 +115,22 @@ Eigen::Vector3d xyz2ypd(const Eigen::Vector3d & xyz)
 Eigen::MatrixXd xyz2ypd_jacobian(const Eigen::Vector3d & xyz)
 {
   auto x = xyz[0], y = xyz[1], z = xyz[2];
+  const double rho2 = std::max(x * x + y * y, 1e-12);
+  const double rho = std::sqrt(rho2);
+  const double r2 = std::max(rho2 + z * z, 1e-12);
+  const double r = std::sqrt(r2);
 
-  auto dyaw_dx = -y / (x * x + y * y);
-  auto dyaw_dy = x / (x * x + y * y);
+  auto dyaw_dx = -y / rho2;
+  auto dyaw_dy = x / rho2;
   auto dyaw_dz = 0.0;
 
-  auto dpitch_dx = -(x * z) / ((z * z / (x * x + y * y) + 1) * std::pow((x * x + y * y), 1.5));
-  auto dpitch_dy = -(y * z) / ((z * z / (x * x + y * y) + 1) * std::pow((x * x + y * y), 1.5));
-  auto dpitch_dz = 1 / ((z * z / (x * x + y * y) + 1) * std::pow((x * x + y * y), 0.5));
+  auto dpitch_dx = -(x * z) / (r2 * rho);
+  auto dpitch_dy = -(y * z) / (r2 * rho);
+  auto dpitch_dz = rho / r2;
 
-  auto ddistance_dx = x / std::pow((x * x + y * y + z * z), 0.5);
-  auto ddistance_dy = y / std::pow((x * x + y * y + z * z), 0.5);
-  auto ddistance_dz = z / std::pow((x * x + y * y + z * z), 0.5);
+  auto ddistance_dx = x / r;
+  auto ddistance_dy = y / r;
+  auto ddistance_dz = z / r;
 
   // clang-format off
   Eigen::MatrixXd J{
@@ -188,7 +195,8 @@ double get_abs_angle(const Eigen::Vector2d & vec1, const Eigen::Vector2d & vec2)
   if (vec1.norm() == 0. || vec2.norm() == 0.) {
     return 0.;
   }
-  return std::acos(vec1.dot(vec2) / (vec1.norm() * vec2.norm()));
+  const double cos_val = std::clamp(vec1.dot(vec2) / (vec1.norm() * vec2.norm()), -1.0, 1.0);
+  return std::acos(cos_val);
 }
 
 double limit_min_max(double input, double min, double max)

@@ -42,7 +42,8 @@ int main(int argc, char * argv[])
   io::CBoard cboard(config_path);
   io::Camera camera(config_path);
 
-  auto_aim::multithread::MultiThreadDetector detector(config_path, true);
+  // 关闭 YOLOV5 内置的第二调试窗，避免虚拟机软渲染双窗口 + 每帧多余 3.75MB clone/resize
+  auto_aim::multithread::MultiThreadDetector detector(config_path, false);
   auto_aim::Solver solver(config_path);
   auto_aim::Tracker tracker(config_path, solver);
   auto_aim::Aimer aimer(config_path);
@@ -54,8 +55,10 @@ int main(int argc, char * argv[])
     std::chrono::steady_clock::time_point t;
 
     while (!exiter.exit()) {
+      if (!detector.wait_for_slot()) break;
       camera.read(img, t);
-      detector.push(img, t);
+      if (exiter.exit() || img.empty()) break;
+      detector.push(std::move(img), t);
     }
   });
 
@@ -66,6 +69,7 @@ int main(int argc, char * argv[])
     auto t0 = std::chrono::steady_clock::now();
     /// 自瞄核心逻辑
     auto [img, armors, t] = detector.debug_pop();
+    if (img.empty()) break;
     Eigen::Quaterniond q = cboard.imu_at(t - 1ms);
     mode = cboard.mode;
 
@@ -87,7 +91,9 @@ int main(int argc, char * argv[])
 
     nlohmann::json data;
     data["src"] = 1;  // 1 = 主循环（本处），2 = CommandGener 线程
-    data["t"] = tools::delta_time(std::chrono::steady_clock::now(), t0);
+    const auto t_now = std::chrono::steady_clock::now();
+    data["t"] = tools::delta_time(t_now, t0);
+    data["frame_age_ms"] = tools::delta_time(t_now, t) * 1000.0;
 
     // 装甲板原始观测数据
     data["armor_num"] = armors.size();
@@ -104,21 +110,27 @@ int main(int argc, char * argv[])
     }
     if (!armors.empty()) {
       auto min_x = 1e10;
-      auto & armor = armors.front();
+      auto_aim::Armor * best_armor = nullptr;
       for (auto & a : armors) {
         if (a.center.x < min_x) {
           min_x = a.center.x;
-          armor = a;
+          best_armor = &a;
         }
-      }  //always left
-      solver.solve(armor);
-      data["armor_x"] = armor.xyz_in_world[0];
-      data["armor_y"] = armor.xyz_in_world[1];
-      data["armor_yaw"] = armor.ypr_in_world[0] * 57.3;
-      data["armor_yaw_raw"] = armor.yaw_raw * 57.3;
-      // 分类结果，用于排查"name/type 帧间跳变导致 tracker 匹配失败 → 掉 lost"
-      data["armor_name"] = static_cast<int>(armor.name);
-      data["armor_type"] = static_cast<int>(armor.type);
+      }  // always left
+      if (best_armor != nullptr) {
+        // tracker.track() 已用先验求解过匹配板的 PnP；仅在未求解（如 lost/未匹配）时补解，
+        // 避免每帧重复跑 140 次重投影搜索，且日志里的 armor_yaw 与送入 EKF 的真实观测量一致
+        if (best_armor->xyz_in_world.squaredNorm() < 1e-6) {
+          solver.solve(*best_armor);
+        }
+        data["armor_x"] = best_armor->xyz_in_world[0];
+        data["armor_y"] = best_armor->xyz_in_world[1];
+        data["armor_yaw"] = best_armor->ypr_in_world[0] * 57.3;
+        data["armor_yaw_raw"] = best_armor->yaw_raw * 57.3;
+        // 分类结果，用于排查"name/type 帧间跳变导致 tracker 匹配失败 → 掉 lost"
+        data["armor_name"] = static_cast<int>(best_armor->name);
+        data["armor_type"] = static_cast<int>(best_armor->type);
+      }
     }
 
     if (!targets.empty()) {
@@ -147,8 +159,8 @@ int main(int argc, char * argv[])
         }
       }
 
-      // aimer瞄准位置
-      auto aim_point = aimer.debug_aim_point;
+      // aimer瞄准位置（线程安全快照，避免与 500Hz CommandGener 线程竞争撕裂读）
+      auto aim_point = aimer.get_debug_aim_point();
       Eigen::Vector4d aim_xyza = aim_point.xyza;
       auto image_points =
         solver.reproject_armor(aim_xyza.head(3), aim_xyza[3], target.armor_type, target.name);
@@ -221,16 +233,21 @@ int main(int argc, char * argv[])
     // 云台响应情况
     data["gimbal_yaw"] = ypr[0] * 57.3;
     data["gimbal_pitch"] = ypr[1] * 57.3;
-    data["bullet_speed"] = cboard.bullet_speed;
+    data["bullet_speed"] = cboard.bullet_speed.load();
 
     plotter.plot(data);
 
     cv::resize(img, img, {}, 0.5, 0.5);  // 显示时缩小图片尺寸
     cv::imshow("reprojection", img);
     auto key = cv::waitKey(1);
-    if (key == 'q') break;
+    if (key == 'q') {
+      exiter.request_exit();
+      break;
+    }
   }
 
+  exiter.request_exit();
+  detector.stop();
   detect_thread.join();
 
   return 0;

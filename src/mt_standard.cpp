@@ -67,15 +67,18 @@ int main(int argc, char * argv[])
 
     while (!exiter.exit()) {
       if (mode.load() == io::Mode::auto_aim) {
+        if (!detector.wait_for_slot()) break;
         camera.read(img, t);
-        detector.push(img, t);
-      } else
-        continue;
+        if (exiter.exit() || img.empty()) break;
+        detector.push(std::move(img), t);
+      } else {
+        std::this_thread::sleep_for(5ms);
+      }
     }
   });
 
   while (!exiter.exit()) {
-    mode = cboard.mode;
+    mode.store(cboard.mode.load());
 
     if (last_mode != mode) {
       tools::logger()->info("Switch to {}", io::MODES[mode]);
@@ -85,6 +88,7 @@ int main(int argc, char * argv[])
     /// 自瞄
     if (mode.load() == io::Mode::auto_aim) {
       auto [img, armors, t] = detector.debug_pop();
+      if (img.empty()) break;
       Eigen::Quaterniond q = cboard.imu_at(t - 1ms);
 
       // recorder.record(img, q, t);
@@ -128,10 +132,13 @@ int main(int argc, char * argv[])
       }
       cboard.send(buff_command);
 
-    } else
-      continue;
+    } else {
+      std::this_thread::sleep_for(5ms);
+    }
   }
 
+  exiter.request_exit();
+  detector.stop();
   detect_thread.join();
 
   return 0;

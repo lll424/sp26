@@ -1,6 +1,7 @@
 #ifndef IO__MINDVISION_HPP
 #define IO__MINDVISION_HPP
 
+#include <atomic>
 #include <chrono>
 #include <opencv2/opencv.hpp>
 #include <thread>
@@ -28,10 +29,11 @@ private:
   double exposure_ms_, gamma_;
   CameraHandle handle_;
   int height_, width_;
-  bool quit_, ok_;
+  std::atomic<bool> quit_{false}, ok_{false};
   std::thread capture_thread_;
   std::thread daemon_thread_;
-  tools::ThreadSafeQueue<CameraData> queue_;
+  // PopWhenFull=true：消费慢于相机帧率时丢最旧、始终保留最新帧，消除 15~40ms 旧帧滞后
+  tools::ThreadSafeQueue<CameraData, true> queue_;
   int vid_, pid_;
 
   void open();

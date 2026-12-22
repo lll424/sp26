@@ -4,6 +4,7 @@
 #include <Eigen/Dense>
 #include <chrono>
 #include <list>
+#include <mutex>
 
 #include "io/cboard.hpp"
 #include "io/command.hpp"
@@ -14,8 +15,8 @@ namespace auto_aim
 
 struct AimPoint
 {
-  bool valid;
-  Eigen::Vector4d xyza;
+  bool valid = false;
+  Eigen::Vector4d xyza = Eigen::Vector4d::Zero();
   // 这个瞄准点对应的槽位号（-1 = 未知）。
   // 有了它才能把高度还原成「中心高度 + 该槽位的 h」，
   // 从而彻底摆脱 predict 里 vz*dt 的污染。
@@ -26,14 +27,20 @@ class Aimer
 {
 public:
   AimPoint debug_aim_point;
+  AimPoint get_debug_aim_point() const
+  {
+    std::lock_guard<std::mutex> lk(debug_mtx_);
+    return debug_aim_point;
+  }
+
   explicit Aimer(const std::string & config_path);
   io::Command aim(
-    std::list<Target> targets, std::chrono::steady_clock::time_point timestamp, double bullet_speed,
-    bool to_now = true);
+    const std::list<Target> & targets, std::chrono::steady_clock::time_point timestamp,
+    double bullet_speed, bool to_now = true);
 
   io::Command aim(
-    std::list<Target> targets, std::chrono::steady_clock::time_point timestamp, double bullet_speed,
-    io::ShootMode shoot_mode, bool to_now = true);
+    const std::list<Target> & targets, std::chrono::steady_clock::time_point timestamp,
+    double bullet_speed, io::ShootMode shoot_mode, bool to_now = true);
 
 private:
   double yaw_offset_;
@@ -82,8 +89,10 @@ private:
   // 小陀螺选板模式的迟滞状态：|w| > 2.0 rad/s 进入陀螺选板，|w| < 1.2 rad/s 才退出，
   // 防止 w 在 2.0 附近轻微波动时在「小陀螺/普通锁定」间单帧横跳，导致指令突变 20°。
   bool is_spin_mode_ = false;
+  mutable std::mutex debug_mtx_;
 
-  AimPoint choose_aim_point(const Target & target);
+  AimPoint choose_aim_point_state(
+    const Eigen::VectorXd & ekf_x, int armor_num, bool jumped, ArmorName name, bool commit_state);
 };
 
 }  // namespace auto_aim

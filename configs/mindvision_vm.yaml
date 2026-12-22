@@ -26,7 +26,7 @@ camera_name: "mindvision"
 # 2.0ms 是 2026-11-17/18 标定 R_dig 时使用的曝光，不要随意改动，
 # 否则已标定的 R 与噪声水平失配（σ ∝ 1/√t_exp）。
 # 真机 sentry.yaml 用 0.8ms，上车后需按 σ² 比例放大 R 再复核 nis。
-exposure_ms: 6.0
+exposure_ms: 1.0
 gamma: 0.5
 vid_pid: "f622:d13a"
 
@@ -69,7 +69,7 @@ serial_baud: 115200
 default_bullet_speed: 25.0
 
 # PID 参数（参考 new_detect_test 的 SerialPidConfig 默认）
-pid_yaw_kp: 0.32
+pid_yaw_kp: 0.62
 pid_yaw_ki: 0.05
 pid_yaw_kd: 0.010
 pid_yaw_i_zone: 3.0
@@ -78,7 +78,7 @@ pid_yaw_deadband: 0.05
 pid_yaw_max_out: 30.0
 # 角速度前馈（单位 s）：每 1 deg/s 目标角速度叠加的增量（度），不加 kp 即可消除动态跟枪拖尾
 # 实机辨识云台增益约 12.6 (deg/s)/deg -> 理论 1/G ≈ 0.079s，先取保守值 0.05（可按拖尾微调 0.04~0.08）
-pid_yaw_kff: 0.05
+pid_yaw_kff: 0.065
 pid_yaw_ff_max: 6.0
 pid_pitch_kp: 0.2
 pid_pitch_ki: 0.00
@@ -104,16 +104,16 @@ single_armor_test: false
 
 #####-----aimer参数-----#####
 yaw_offset: 0.0
-pitch_offset: 0.0
+pitch_offset: -1.0
 # 枪口相对相机光心的竖直偏移（米），枪口比相机高为正。
 # 彻底解法：弹道解算从枪口出发，解决"枪口比相机高导致实弹偏高"。
 # ⚠️ 按实际安装量测后填（枪口比相机高 10cm → 0.1）。
 muzzle_height: 0.1
-comming_angle: 70
-leaving_angle: 20
+comming_angle: 45
+leaving_angle: 45
 decision_speed: 8
-high_speed_delay_time: 0.030
-low_speed_delay_time: 0.015
+high_speed_delay_time: 0.1
+low_speed_delay_time: 0.08
 
 #####-----shooter参数-----#####
 first_tolerance: 3

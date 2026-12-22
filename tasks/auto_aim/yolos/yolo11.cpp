@@ -10,8 +10,8 @@
 
 namespace auto_aim
 {
-YOLO11::YOLO11(const std::string & config_path, bool debug)
-: debug_(debug), detector_(config_path, false)
+YOLO11::YOLO11(const std::string & config_path, bool debug, bool init_model)
+: debug_(debug), detector_(config_path, false, false)
 {
   auto yaml = YAML::LoadFile(config_path);
 
@@ -19,6 +19,9 @@ YOLO11::YOLO11(const std::string & config_path, bool debug)
   device_ = yaml["device"].as<std::string>();
   binary_threshold_ = yaml["threshold"].as<double>();
   min_confidence_ = yaml["min_confidence"].as<double>();
+  if (yaml["yolo_score_threshold"]) {
+    score_threshold_ = std::clamp(yaml["yolo_score_threshold"].as<float>(), 0.05f, 0.99f);
+  }
   int x = 0, y = 0, width = 0, height = 0;
   x = yaml["roi"]["x"].as<int>();
   y = yaml["roi"]["y"].as<int>();
@@ -29,7 +32,7 @@ YOLO11::YOLO11(const std::string & config_path, bool debug)
   offset_ = cv::Point2f(x, y);
 
   save_path_ = "imgs";
-  std::filesystem::create_directory(save_path_);
+  if (!init_model) return;
   auto model = core_.read_model(model_path_);
   ov::preprocess::PrePostProcessor ppp(model);
   auto & input = ppp.input();

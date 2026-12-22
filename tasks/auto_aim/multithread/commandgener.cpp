@@ -19,7 +19,7 @@ CommandGener::~CommandGener()
 {
   {
     std::lock_guard<std::mutex> lock(mtx_);
-    stop_ = true;
+    stop_.store(true, std::memory_order_release);
   }
   cv_.notify_all();
   if (thread_.joinable()) thread_.join();
@@ -29,31 +29,41 @@ void CommandGener::push(
   const std::list<auto_aim::Target> & targets, const std::chrono::steady_clock::time_point & t,
   double bullet_speed, const Eigen::Vector3d & gimbal_pos)
 {
-  std::lock_guard<std::mutex> lock(mtx_);
-  latest_ = {targets, t, bullet_speed, gimbal_pos};
+  {
+    std::lock_guard<std::mutex> lock(mtx_);
+    latest_ = {targets, t, bullet_speed, gimbal_pos};
+    ++version_;
+  }
   cv_.notify_one();
 }
 
 void CommandGener::generate_command()
 {
   auto t0 = std::chrono::steady_clock::now();
-  while (!stop_) {
-    std::optional<Input> input;
+  // 固定 400Hz (2.5ms) 节拍：与实机增量 PID / 前馈标定节拍（原 ~383Hz, p50=2.48ms）对齐，
+  // 避免 Aimer 提速后发包频率飙升 ~25% 导致增量环路等效增益 kp/kff 被静默放大而发抖
+  constexpr auto kPeriod = std::chrono::microseconds(2500);
+  auto next_tick = t0 + kPeriod;
+  std::optional<Input> cached;
+  uint64_t cached_version = 0;
+
+  while (!stop_.load(std::memory_order_acquire)) {
     {
       std::lock_guard<std::mutex> lock(mtx_);
-      if (latest_ && tools::delta_time(std::chrono::steady_clock::now(), latest_->t) < 0.2) {
-        input = latest_;
-      } else
-        input = std::nullopt;
+      if (version_ != cached_version) {
+        cached = latest_;
+        cached_version = version_;
+      }
     }
-    if (input) {
-      auto command = aimer_.aim(input->targets_, input->t, input->bullet_speed);
-      command.shoot = shooter_.shoot(command, aimer_, input->targets_, input->gimbal_pos);
-      command.horizon_distance = input->targets_.empty()
+
+    if (cached && tools::delta_time(std::chrono::steady_clock::now(), cached->t) < 0.2) {
+      auto command = aimer_.aim(cached->targets_, cached->t, cached->bullet_speed);
+      command.shoot = shooter_.shoot(command, aimer_, cached->targets_, cached->gimbal_pos);
+      command.horizon_distance = cached->targets_.empty()
                                    ? 0
                                    : std::sqrt(
-                                       tools::square(input->targets_.front().ekf_x()[0]) +
-                                       tools::square(input->targets_.front().ekf_x()[2]));
+                                       tools::square(cached->targets_.front().ekf_x()[0]) +
+                                       tools::square(cached->targets_.front().ekf_x()[2]));
       cboard_.send(command);
       if (debug_) {
         nlohmann::json data;
@@ -70,7 +80,14 @@ void CommandGener::generate_command()
         plotter_.plot(data);
       }
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));  //approximately 500Hz
+
+    auto now = std::chrono::steady_clock::now();
+    if (next_tick < now) {
+      // VM 调度偶发卡顿时跳过过期节拍，防止连续突发补发多包增量冲击云台
+      next_tick = now + kPeriod;
+    }
+    std::this_thread::sleep_until(next_tick);
+    next_tick += kPeriod;
   }
 }
 

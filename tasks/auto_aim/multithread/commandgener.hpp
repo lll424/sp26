@@ -1,6 +1,8 @@
 #ifndef AUTO_AIM_MULTITHREAD__HPP
 #define AUTO_AIM_MULTITHREAD__HPP
 
+#include <atomic>
+#include <cstdint>
 #include <optional>
 
 #include "io/cboard.hpp"
@@ -43,10 +45,12 @@ private:
   tools::Plotter & plotter_;
 
   std::optional<Input> latest_;
+  uint64_t version_ = 0;
   std::mutex mtx_;
   std::condition_variable cv_;
   std::thread thread_;
-  bool stop_, debug_;
+  std::atomic<bool> stop_{false};
+  bool debug_;
 
   void generate_command();
 };

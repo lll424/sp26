@@ -10,9 +10,12 @@
 
 namespace auto_aim
 {
-Detector::Detector(const std::string & config_path, bool debug)
-: classifier_(config_path), debug_(debug)
+Detector::Detector(const std::string & config_path, bool debug, bool use_classifier)
+: debug_(debug)
 {
+  if (use_classifier) {
+    classifier_.emplace(config_path);
+  }
   auto yaml = YAML::LoadFile(config_path);
 
   threshold_ = yaml["threshold"].as<double>();
@@ -39,7 +42,7 @@ std::list<Armor> Detector::detect(const cv::Mat & bgr_img, int frame_count)
   // 进行二值化
   cv::Mat binary_img;
   cv::threshold(gray_img, binary_img, threshold_, 255, cv::THRESH_BINARY);
-  cv::imshow("binary_img", binary_img);
+  if (debug_) cv::imshow("binary_img", binary_img);
 
   // 获取轮廓点
   std::vector<std::vector<cv::Point>> contours;
@@ -73,7 +76,7 @@ std::list<Armor> Detector::detect(const cv::Mat & bgr_img, int frame_count)
       if (!check_geometry(armor)) continue;
 
       armor.pattern = get_pattern(bgr_img, armor);
-      classifier_.classify(armor);
+      if (classifier_.has_value()) classifier_->classify(armor);
       if (!check_name(armor)) continue;
 
       armor.type = get_type(armor);
@@ -136,18 +139,15 @@ bool Detector::detect(Armor & armor, const cv::Mat & bgr_img)
   auto tr1 = (tr + br) / 2 - rt2b;
   auto tl2tr = tr1 - tl1;
   auto bl2br = br1 - bl1;
-  auto tl2 = (tl1 + tr) / 2 - 0.75 * tl2tr;
-  auto tr2 = (tl1 + tr) / 2 + 0.75 * tl2tr;
-  auto bl2 = (bl1 + br) / 2 - 0.75 * bl2br;
-  auto br2 = (bl1 + br) / 2 + 0.75 * bl2br;
+  auto tl2 = (tl1 + tr1) / 2 - 0.75 * tl2tr;
+  auto tr2 = (tl1 + tr1) / 2 + 0.75 * tl2tr;
+  auto bl2 = (bl1 + br1) / 2 - 0.75 * bl2br;
+  auto br2 = (bl1 + br1) / 2 + 0.75 * bl2br;
   // 构造新的四个角点
   std::vector<cv::Point> points = {tl2, tr2, br2, bl2};
   auto armor_rotaterect = cv::minAreaRect(points);
-  cv::Rect boundingBox = armor_rotaterect.boundingRect();
-  // 检查boundingBox是否超出图像边界
-  if (
-    boundingBox.x < 0 || boundingBox.y < 0 || boundingBox.x + boundingBox.width > bgr_img.cols ||
-    boundingBox.y + boundingBox.height > bgr_img.rows) {
+  cv::Rect boundingBox = armor_rotaterect.boundingRect() & cv::Rect(0, 0, bgr_img.cols, bgr_img.rows);
+  if (boundingBox.width <= 0 || boundingBox.height <= 0) {
     return false;
   }
 
@@ -176,16 +176,12 @@ bool Detector::detect(Armor & armor, const cv::Mat & bgr_img)
 
     if (!check_geometry(lightbar)) continue;
 
-    lightbar.color = get_color(bgr_img, contour);
     // lightbar_points_corrector(lightbar, gray_img); //关闭PCA
     lightbars.emplace_back(lightbar);
     lightbar_id += 1;
   }
 
   if (lightbars.size() < 2) return false;
-
-  // 将灯条从左到右排序
-  lightbars.sort([](const Lightbar & a, const Lightbar & b) { return a.center.x < b.center.x; });
 
   // 计算与 tl_roi, bl_roi 和 br_roi, tr_roi 距离最近的灯条
   Lightbar * closest_left_lightbar = nullptr;
@@ -217,14 +213,20 @@ bool Detector::detect(Armor & armor, const cv::Mat & bgr_img)
   // tools::draw_points(armor_roi, points2f, {0, 0, 255}, 2);
   // cv::imshow("armor_roi", armor_roi);
 
+  // 保持保守的 15px 门限：高曝光（如 6ms）运动拖影时传统二值化灯条边缘易抖，
+  // 门限过宽会把模糊灯条替换掉更稳的 YOLO 关键点，导致 PnP 观测噪声上升
   if (
     closest_left_lightbar && closest_right_lightbar &&
-    min_distance_br_tr + min_distance_tl_bl < 15) {
-    // 将四个点从armor_roi坐标系转换到原始图像坐标系
-    armor.points[0] = closest_left_lightbar->top + cv::Point2f(boundingBox.x, boundingBox.y);
-    armor.points[1] = closest_right_lightbar->top + cv::Point2f(boundingBox.x, boundingBox.y);
-    armor.points[2] = closest_right_lightbar->bottom + cv::Point2f(boundingBox.x, boundingBox.y);
-    armor.points[3] = closest_left_lightbar->bottom + cv::Point2f(boundingBox.x, boundingBox.y);
+    closest_left_lightbar != closest_right_lightbar &&
+    min_distance_br_tr + min_distance_tl_bl < 15.0f) {
+    // 将四个点从armor_roi坐标系转换到原始图像坐标系，并同步更新中心点
+    const cv::Point2f roi_offset(boundingBox.x, boundingBox.y);
+    armor.points[0] = closest_left_lightbar->top + roi_offset;
+    armor.points[1] = closest_right_lightbar->top + roi_offset;
+    armor.points[2] = closest_right_lightbar->bottom + roi_offset;
+    armor.points[3] = closest_left_lightbar->bottom + roi_offset;
+    armor.center =
+      (armor.points[0] + armor.points[1] + armor.points[2] + armor.points[3]) * 0.25f;
     return true;
   }
 
@@ -286,6 +288,7 @@ cv::Mat Detector::get_pattern(const cv::Mat & bgr_img, const Armor & armor) cons
   auto roi_top = std::max<int>(std::min(tl.y, tr.y), 0);
   auto roi_right = std::min<int>(std::max(tr.x, br.x), bgr_img.cols);
   auto roi_bottom = std::min<int>(std::max(bl.y, br.y), bgr_img.rows);
+  if (roi_right <= roi_left || roi_bottom <= roi_top) return cv::Mat();
   auto roi_tl = cv::Point(roi_left, roi_top);
   auto roi_br = cv::Point(roi_right, roi_bottom);
   auto roi = cv::Rect(roi_tl, roi_br);
