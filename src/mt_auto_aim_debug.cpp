@@ -65,6 +65,12 @@ int main(int argc, char * argv[])
   auto mode = io::Mode::idle;
   auto last_mode = io::Mode::idle;
 
+  // 每 1 秒汇总输出一次帧率与平均帧龄（~0.005% CPU，避免每帧 flush 拖慢主循环）
+  auto fps_window_start = std::chrono::steady_clock::now();
+  int fps_frames = 0;
+  double age_sum_ms = 0.0;
+  double cur_fps = 0.0;
+
   while (!exiter.exit()) {
     auto t0 = std::chrono::steady_clock::now();
     /// 自瞄核心逻辑
@@ -87,13 +93,29 @@ int main(int argc, char * argv[])
     commandgener.push(targets, t, cboard.bullet_speed, ypr);  // 发送给决策线程
 
     /// debug
-    tools::draw_text(img, fmt::format("[{}]", tracker.state()), {10, 30}, {255, 255, 255});
+    const auto t_now = std::chrono::steady_clock::now();
+    const double frame_age_ms = tools::delta_time(t_now, t) * 1000.0;
+    fps_frames++;
+    age_sum_ms += frame_age_ms;
+    const double fps_elapsed = tools::delta_time(t_now, fps_window_start);
+    if (fps_elapsed >= 1.0) {
+      cur_fps = fps_frames / fps_elapsed;
+      tools::logger()->info(
+        "[FPS] {:.1f} fps | age: {:.1f} ms | state: {}", cur_fps, age_sum_ms / fps_frames,
+        tracker.state());
+      fps_window_start = t_now;
+      fps_frames = 0;
+      age_sum_ms = 0.0;
+    }
+
+    tools::draw_text(
+      img, fmt::format("[{}] {:.1f} FPS", tracker.state(), cur_fps), {10, 30}, {255, 255, 255});
 
     nlohmann::json data;
     data["src"] = 1;  // 1 = 主循环（本处），2 = CommandGener 线程
-    const auto t_now = std::chrono::steady_clock::now();
     data["t"] = tools::delta_time(t_now, t0);
-    data["frame_age_ms"] = tools::delta_time(t_now, t) * 1000.0;
+    data["frame_age_ms"] = frame_age_ms;
+    data["fps"] = cur_fps;
 
     // 装甲板原始观测数据
     data["armor_num"] = armors.size();

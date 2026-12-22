@@ -77,6 +77,11 @@ int main(int argc, char * argv[])
     }
   });
 
+  // 每 1 秒汇总输出一次帧率与平均帧龄（低开销，避免每帧落盘 flush）
+  auto fps_window_start = std::chrono::steady_clock::now();
+  int fps_frames = 0;
+  double age_sum_ms = 0.0;
+
   while (!exiter.exit()) {
     mode.store(cboard.mode.load());
 
@@ -101,6 +106,18 @@ int main(int argc, char * argv[])
 
       commandgener.push(targets, t, cboard.bullet_speed, ypr);  // 发送给决策线程
 
+      const auto t_now = std::chrono::steady_clock::now();
+      fps_frames++;
+      age_sum_ms += tools::delta_time(t_now, t) * 1000.0;
+      const double fps_elapsed = tools::delta_time(t_now, fps_window_start);
+      if (fps_elapsed >= 1.0) {
+        tools::logger()->info(
+          "[FPS] {:.1f} fps | age: {:.1f} ms | state: {}", fps_frames / fps_elapsed,
+          age_sum_ms / fps_frames, tracker.state());
+        fps_window_start = t_now;
+        fps_frames = 0;
+        age_sum_ms = 0.0;
+      }
     }
 
     /// 打符
