@@ -3,6 +3,7 @@
 
 #include <Eigen/Dense>
 #include <list>
+#include <mutex>
 #include <optional>
 
 #include "tasks/auto_aim/target.hpp"
@@ -33,7 +34,12 @@ struct Plan
 class Planner
 {
 public:
-  Eigen::Vector4d debug_xyza;
+  Eigen::Vector4d debug_xyza = Eigen::Vector4d::Zero();
+  Eigen::Vector4d get_debug_xyza() const
+  {
+    std::lock_guard<std::mutex> lk(debug_mtx_);
+    return debug_xyza;
+  }
   Planner(const std::string & config_path);
 
   Plan plan(Target target, double bullet_speed);
@@ -42,8 +48,11 @@ public:
 private:
   double yaw_offset_;
   double pitch_offset_;
+  double muzzle_height_ = 0.0;
   double fire_thresh_;
+  int shoot_offset_ = 2;
   double low_speed_delay_time_, high_speed_delay_time_, decision_speed_;
+  mutable std::mutex debug_mtx_;
 
   TinySolver * yaw_solver_;
   TinySolver * pitch_solver_;
@@ -51,8 +60,10 @@ private:
   void setup_yaw_solver(const std::string & config_path);
   void setup_pitch_solver(const std::string & config_path);
 
-  Eigen::Matrix<double, 2, 1> aim(const Target & target, double bullet_speed);
-  Trajectory get_trajectory(Target & target, double yaw0, double bullet_speed);
+  Eigen::Matrix<double, 2, 1> aim_state(
+    const Eigen::VectorXd & x, int armor_num, double bullet_speed, Eigen::Vector4d * out_xyza = nullptr) const;
+  Trajectory get_trajectory(
+    const Eigen::VectorXd & x0, int armor_num, double yaw0, double bullet_speed);
 };
 
 }  // namespace auto_aim

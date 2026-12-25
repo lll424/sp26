@@ -293,8 +293,11 @@ void Solver::optimize_yaw(Armor & armor, std::optional<double> yaw_prior) const
   //   这就是迟滞：临界点上不会逐帧来回跳，同时 Solver 保持无状态不串台。
   // ---------------------------------------------------------------------------
 
-  constexpr double HYSTERESIS_PX = 1.5;  // 新解必须省这么多像素才允许换支
-  // 判据用"平均每点像素误差"，所以这个阈值不随装甲板大小漂移
+  // 自适应迟滞：近处大板保持 1.5 px 强防抖，远处/暗光小板按像素高度比例放宽，
+  // 防止单帧噪声推到镜像面后因固定 1.5 px 门槛过高而被死锁在错误分支。
+  const double armor_px_h =
+    0.5 * (cv::norm(armor.points[3] - armor.points[0]) + cv::norm(armor.points[2] - armor.points[1]));
+  const double hysteresis_px = std::clamp(0.025 * armor_px_h, 0.35, 1.5);
 
   // 预计算循环不变量：R_world2cam / t_cam / 装甲板半宽半高与 pitch 三角函数只需算 1 次
   const Eigen::Matrix3d R_world2cam = R_camera2gimbal_.transpose() * R_gimbal2world_.transpose();
@@ -341,7 +344,7 @@ void Solver::optimize_yaw(Armor & armor, std::optional<double> yaw_prior) const
         }
       }
       near_min_error /= 4.0;
-      if (min_error + HYSTERESIS_PX > near_min_error) {
+      if (min_error + hysteresis_px > near_min_error) {
         best_yaw = near_yaw;
       }
     }

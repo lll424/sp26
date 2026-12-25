@@ -80,8 +80,8 @@ Eigen::Matrix4d compute_base_R(const Armor & armor)
   const double s_da = std::sin(std::min(delta_angle, CV_PI / 2.0));
 
   const double sigma_dist = 0.025 + 0.075 * s_da + 0.007 * dist * dist;
-  const double front_bump = 0.055 * std::exp(-(delta_angle * delta_angle) / 0.08);
-  const double sigma_angle = 0.065 + 0.015 * dist + 0.06 * s_da * s_da + front_bump;
+  const double front_bump = 0.025 * std::exp(-(delta_angle * delta_angle) / 0.08);
+  const double sigma_angle = 0.045 + 0.015 * dist + 0.06 * s_da * s_da + front_bump;
 
   Eigen::Matrix4d R = Eigen::Matrix4d::Zero();
   R(0, 0) = 1e-4;
@@ -344,7 +344,14 @@ Target::Target(
   fuse_models();
 }
 
-Target::Target(double x, double vyaw, double radius, double h) : armor_num_(4)
+Target::Target(double x, double vyaw, double radius, double h)
+: jumped(true),
+  last_id(0),
+  armor_num_(4),
+  switch_count_(0),
+  update_count_(10),
+  is_switch_(false),
+  is_converged_(true)
 {
   Eigen::VectorXd x0{{x, 0, 0, 0, 0, 0, 0, vyaw, radius, 0, h}};
   Eigen::VectorXd P0_dig{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}};
@@ -391,9 +398,11 @@ void Target::predict(double dt)
     base_q_z = 0.05;
     base_q_w = 0.02;
   } else {
-    base_q_xy = 8.0;
-    base_q_z = 1.0;
-    base_q_w = 3.0;
+    // 已有自适应 g_pos / g_rot 在真实机动/变速时放大过程噪声；
+    // 稳态基准压低平动与角速度噪声，防止 4m 远距单板噪声把 w 拉成 1~4 rad/s 锯齿导致红框乱飞。
+    base_q_xy = 1.5;
+    base_q_z = 0.8;
+    base_q_w = 0.35;
   }
 
   auto f = [&](const Eigen::VectorXd & x) -> Eigen::VectorXd {
@@ -638,12 +647,14 @@ bool Target::update_single_model_batch(
   //   - 单板大斜角 (>56°) / 朝向翻支 / 强机动高新息：gamma_g 冻结或压低，防止机动污染半径。
   const double chi2_95 = (m_vis == 2) ? kChi2_8_95 : kChi2_4_95;
   double gamma_g = 0.0;
-  if (m_vis >= 2) {
-    gamma_g = (max_da < kMaxGeomDaRad && nis_eval < chi2_95) ? 1.0 : 0.0;
-  } else if (model.jumped) {
-    if (max_da < kMaxGeomDaRad && nis_eval < chi2_95 && !any_yaw_hardened) {
-      const double maneuver = std::max(model.g_pos, model.g_rot);
-      gamma_g = (maneuver > 1.2) ? std::clamp(1.0 / (maneuver * maneuver), 0.1, 1.0) : 1.0;
+  if (!r_locked_) {
+    if (m_vis >= 2) {
+      gamma_g = (max_da < kMaxGeomDaRad && nis_eval < chi2_95) ? 1.0 : 0.0;
+    } else if (model.jumped) {
+      if (max_da < kMaxGeomDaRad && nis_eval < chi2_95 && !any_yaw_hardened) {
+        const double maneuver = std::max(model.g_pos, model.g_rot);
+        gamma_g = (maneuver > 1.2) ? std::clamp(1.0 / (maneuver * maneuver), 0.1, 1.0) : 1.0;
+      }
     }
   }
   model.geom_gamma = gamma_g;
@@ -673,12 +684,22 @@ bool Target::update_single_model_batch(
     update_adaptive_q(e_pos, e_rot, model.g_pos, model.g_rot);
   }
 
-  // 半径软护栏：限制每个子模型在各自半径档位 ±5cm 内微调，保证多档网格完整覆盖 [0.13, 0.47]m
-  const double r_min = std::max(0.12, model.base_radius - kRadiusHalfSpan);
-  const double r_max = std::min(0.52, model.base_radius + kRadiusHalfSpan);
-  model.ekf.x[8] = std::clamp(model.ekf.x[8], r_min, r_max);
-  const double r2 = std::clamp(model.ekf.x[8] + model.ekf.x[9], 0.12, 0.52);
-  model.ekf.x[9] = r2 - model.ekf.x[8];
+  // 半径与长短轴差软护栏：
+  //   - r 限制在各自半径档位 ±5cm 内，保证 5 档网格完整覆盖 [0.13, 0.47]m；
+  //   - 长短轴差 |l| 限制在 ±2.5cm，防止远距(4m+)单目深度噪声把圆形靶拉成长短轴不对称矩形造成切板双跳。
+  constexpr double kMaxAxisDiff = 0.025;
+  if (r_locked_) {
+    model.ekf.x[8] = locked_r_;
+    model.ekf.x[9] = locked_l_;
+    model.ekf.x[10] = locked_h_;
+  } else {
+    const double r_min = std::max(0.12, model.base_radius - kRadiusHalfSpan);
+    const double r_max = std::min(0.52, model.base_radius + kRadiusHalfSpan);
+    model.ekf.x[8] = std::clamp(model.ekf.x[8], r_min, r_max);
+    model.ekf.x[9] = std::clamp(model.ekf.x[9], -kMaxAxisDiff, kMaxAxisDiff);
+    const double r2 = std::clamp(model.ekf.x[8] + model.ekf.x[9], 0.12, 0.52);
+    model.ekf.x[9] = r2 - model.ekf.x[8];
+  }
 
   if (!is_state_valid(model.ekf.x)) {
     model.alive = false;
@@ -696,7 +717,7 @@ void Target::fuse_models()
 {
   if (models_.empty()) return;
 
-  // 1. 找出权重最高的存活子模型
+  // 1. 找出权重最高的存活子模型（带 0.05 权重迟滞，防止临界帧在两个相近模型间反复切换）
   size_t best_idx = models_.size();
   double best_w = -1.0;
   for (size_t i = 0; i < models_.size(); ++i) {
@@ -708,8 +729,36 @@ void Target::fuse_models()
   }
   if (best_idx == models_.size()) return;  // 全部发散，由 diverged() 接管
 
+  if (
+    r_locked_ && best_model_idx_ < models_.size() && models_[best_model_idx_].alive &&
+    is_state_valid(models_[best_model_idx_].ekf.x)) {
+    best_idx = best_model_idx_;
+  } else if (
+    best_model_idx_ < models_.size() && models_[best_model_idx_].alive &&
+    is_state_valid(models_[best_model_idx_].ekf.x) &&
+    best_w <= models_[best_model_idx_].weight + 0.05) {
+    best_idx = best_model_idx_;
+  }
+
   best_model_idx_ = best_idx;
   const auto & best = models_[best_model_idx_];
+
+  // 低权重子模型相位重锚：防止长期失活的子模型在后台漂成反向旋转，偶发噪声时短暂劫持主模型
+  constexpr double kReanchorPhaseRad = 45.0 * CV_PI / 180.0;
+  for (size_t i = 0; i < models_.size(); ++i) {
+    if (i == best_model_idx_) continue;
+    auto & m = models_[i];
+    if (!m.alive || !is_state_valid(m.ekf.x) || m.weight >= 0.02) continue;
+    const double da = std::abs(tools::limit_rad(m.ekf.x[6] - best.ekf.x[6]));
+    const bool opp_spin =
+      (std::abs(best.ekf.x[7]) > 0.3) && (m.ekf.x[7] * best.ekf.x[7] < 0.0);
+    if (da > kReanchorPhaseRad || opp_spin) {
+      m.ekf.x[6] = best.ekf.x[6];
+      m.ekf.x[7] = best.ekf.x[7];
+      m.ekf.P(6, 6) = std::max(m.ekf.P(6, 6), 0.1);
+      m.ekf.P(7, 7) = std::max(m.ekf.P(7, 7), 1.0);
+    }
+  }
 
   // 2. 同步最优模型的监控数据与离散标志，防止错误半径模型的 NIS 误触发 Bad Converge
   last_id = best.last_id;
@@ -744,7 +793,12 @@ void Target::fuse_models()
     w_sum += m.weight;
   }
 
-  if (w_sum > 1e-12) {
+  if (r_locked_) {
+    ekf_.x = best.ekf.x;
+    ekf_.x[8] = locked_r_;
+    ekf_.x[9] = locked_l_;
+    ekf_.x[10] = locked_h_;
+  } else if (w_sum > 1e-12) {
     fused_x /= w_sum;
     fused_x[6] = std::atan2(sin_sum, cos_sum);
     ekf_.x = fused_x;
@@ -752,6 +806,7 @@ void Target::fuse_models()
     ekf_.x = best.ekf.x;
   }
   ekf_.P = best.ekf.P;
+  ekf_.data["r_locked"] = r_locked_ ? 1.0 : 0.0;
 }
 
 bool Target::update(const Armor & armor) { return update_batch({armor}); }
@@ -910,6 +965,53 @@ bool Target::update_batch(const std::vector<Armor> & armors)
     is_switch_ = (last_id != prev_id);
     if (is_switch_) switch_count_++;
     update_count_++;
+    convergened();
+
+    // R 半径收敛锁定 + 异常自动解锁保护：
+    //   - 锁定条件：经历 >=3 次切板、主模型权重 >0.85 且连续 60 帧半径波动 <1.5cm；
+    //   - 自动解锁：若锁定模型的 IMM 权重连续 15 帧跌破 0.35（说明锁错半径或目标切换），自动解锁重收敛。
+    if (r_locked_) {
+      if (best_model_idx_ < models_.size() && models_[best_model_idx_].weight < 0.35) {
+        if (++r_unlock_streak_ >= 15) {
+          r_locked_ = false;
+          r_stable_count_ = 0;
+          r_unlock_streak_ = 0;
+          ekf_.data["r_locked"] = 0.0;
+          tools::logger()->warn("[Target] R unlocked due to low model weight, re-converging.");
+        }
+      } else {
+        r_unlock_streak_ = 0;
+      }
+    } else if (
+      jumped && switch_count_ >= 3 && best_model_idx_ < models_.size() &&
+      models_[best_model_idx_].weight > 0.85) {
+      const double cur_r = ekf_.x[8];
+      const double cur_r2 = ekf_.x[8] + ekf_.x[9];
+      if (r_stable_count_ == 0) {
+        r_anchor_ = cur_r;
+        r2_anchor_ = cur_r2;
+        r_stable_count_ = 1;
+      } else if (std::abs(cur_r - r_anchor_) < 0.015 && std::abs(cur_r2 - r2_anchor_) < 0.015) {
+        r_anchor_ += 0.05 * (cur_r - r_anchor_);
+        r2_anchor_ += 0.05 * (cur_r2 - r2_anchor_);
+        r_stable_count_++;
+        if (r_stable_count_ >= 60) {
+          r_locked_ = true;
+          r_unlock_streak_ = 0;
+          locked_r_ = ekf_.x[8];
+          locked_l_ = ekf_.x[9];
+          locked_h_ = ekf_.x[10];
+          ekf_.data["r_locked"] = 1.0;
+          tools::logger()->info(
+            "[Target] R converged & locked: r={:.3f}m, r2={:.3f}m, h={:.3f}m (model_w={:.2f})",
+            locked_r_, locked_r_ + locked_l_, locked_h_, models_[best_model_idx_].weight);
+        }
+      } else {
+        r_anchor_ = cur_r;
+        r2_anchor_ = cur_r2;
+        r_stable_count_ = 0;
+      }
+    }
     return true;
   }
 
@@ -1049,6 +1151,7 @@ bool Target::update_batch(const std::vector<Armor> & armors)
   if (is_switch_) switch_count_++;
   last_id = id;
   update_count_++;
+  convergened();
 
   return true;
 }

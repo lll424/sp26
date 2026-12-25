@@ -1,5 +1,7 @@
 #include "planner.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <vector>
 
 #include "tools/math_tools.hpp"
@@ -19,6 +21,11 @@ Planner::Planner(const std::string & config_path)
   decision_speed_ = tools::read<double>(yaml, "decision_speed");
   high_speed_delay_time_ = tools::read<double>(yaml, "high_speed_delay_time");
   low_speed_delay_time_ = tools::read<double>(yaml, "low_speed_delay_time");
+  if (yaml["muzzle_height"]) muzzle_height_ = yaml["muzzle_height"].as<double>();
+  if (yaml["fire_delay_time"]) {
+    const double fire_delay = yaml["fire_delay_time"].as<double>();
+    shoot_offset_ = std::clamp(static_cast<int>(std::lround(fire_delay / DT)), 0, HALF_HORIZON - 1);
+  }
 
   setup_yaw_solver(config_path);
   setup_pitch_solver(config_path);
@@ -31,7 +38,27 @@ Plan Planner::plan(Target target, double bullet_speed)
     bullet_speed = 22;
   }
 
-  // 1. Predict fly_time
+  // 1. 纯运动学外推 11D 状态（支持任意正/负时间偏移 tau，避免 Target::predict 忽略 dt<=0
+  //    导致整条轨迹偏移 +0.52 s，同时省去 102 次 5 模型 IMM 矩阵运算）
+  auto extrapolate_x = [](const Eigen::VectorXd & x, double tau) -> Eigen::VectorXd {
+    Eigen::VectorXd out = x;
+    out[0] += x[1] * tau;
+    out[2] += x[3] * tau;
+    out[4] += std::clamp(x[5] * tau, -0.05, 0.05);
+    out[6] = tools::limit_rad(x[6] + x[7] * tau);
+    return out;
+  };
+
+  // 2. 预估子弹飞行时间，并将基准状态外推到子弹命中时刻 (tau = 0)
+  //    若目标刚重锁尚未收敛（前 3 帧），清零速度外推避免单帧噪声把红框甩飞
+  Eigen::VectorXd x_init = target.ekf_x();
+  if (!target.is_converged()) {
+    x_init[1] = 0.0;
+    x_init[3] = 0.0;
+    x_init[5] = 0.0;
+    x_init[7] = 0.0;
+  }
+  const int armor_num = target.armor_num();
   Eigen::Vector3d xyz;
   auto min_dist = 1e10;
   for (auto & xyza : target.armor_xyza_list()) {
@@ -41,15 +68,20 @@ Plan Planner::plan(Target target, double bullet_speed)
       xyz = xyza.head<3>();
     }
   }
-  auto bullet_traj = tools::Trajectory(bullet_speed, min_dist, xyz.z());
-  target.predict(bullet_traj.fly_time);
+  auto bullet_traj = tools::Trajectory(bullet_speed, min_dist, xyz.z() - muzzle_height_);
+  const Eigen::VectorXd x_hit = extrapolate_x(x_init, bullet_traj.fly_time);
 
-  // 2. Get trajectory
+  // 3. 以 x_hit 为中心（i = HALF_HORIZON 对应 tau = 0），生成 [-0.50 s, +0.49 s] 参考轨迹
   double yaw0;
   Trajectory traj;
   try {
-    yaw0 = aim(target, bullet_speed)(0);
-    traj = get_trajectory(target, yaw0, bullet_speed);
+    Eigen::Vector4d xyza_hit = Eigen::Vector4d::Zero();
+    yaw0 = aim_state(x_hit, armor_num, bullet_speed, &xyza_hit)(0);
+    {
+      std::lock_guard<std::mutex> lk(debug_mtx_);
+      debug_xyza = xyza_hit;
+    }
+    traj = get_trajectory(x_hit, armor_num, yaw0, bullet_speed);
   } catch (const std::exception & e) {
     tools::logger()->warn("Unsolvable target {:.2f}", bullet_speed);
     return {false};
@@ -84,7 +116,6 @@ Plan Planner::plan(Target target, double bullet_speed)
   plan.pitch_vel = pitch_solver_->work->x(1, HALF_HORIZON);
   plan.pitch_acc = pitch_solver_->work->u(0, HALF_HORIZON);
 
-  auto shoot_offset_ = 2;
   plan.fire =
     std::hypot(
       traj(0, HALF_HORIZON + shoot_offset_) - yaw_solver_->work->x(0, HALF_HORIZON + shoot_offset_),
@@ -102,7 +133,9 @@ Plan Planner::plan(std::optional<Target> target, double bullet_speed)
 
   auto future = std::chrono::steady_clock::now() + std::chrono::microseconds(int(delay_time * 1e6));
 
-  target->predict(future);
+  if (target->is_converged()) {
+    target->predict(future);
+  }
 
   return plan(*target, bullet_speed);
 }
@@ -153,42 +186,57 @@ void Planner::setup_pitch_solver(const std::string & config_path)
   pitch_solver_->settings->max_iter = 10;
 }
 
-Eigen::Matrix<double, 2, 1> Planner::aim(const Target & target, double bullet_speed)
+Eigen::Matrix<double, 2, 1> Planner::aim_state(
+  const Eigen::VectorXd & x, int armor_num, double bullet_speed, Eigen::Vector4d * out_xyza) const
 {
-  Eigen::Vector3d xyz;
-  double yaw;
-  auto min_dist = 1e10;
+  Eigen::Vector3d xyz = Eigen::Vector3d::Zero();
+  double yaw = 0.0;
+  double min_dist = 1e10;
 
-  for (auto & xyza : target.armor_xyza_list()) {
-    auto dist = xyza.head<2>().norm();
+  for (int id = 0; id < armor_num; ++id) {
+    const double angle = tools::limit_rad(x[6] + id * 2.0 * M_PI / armor_num);
+    const bool use_l_h = (armor_num == 4) && (id == 1 || id == 3);
+    const double r = use_l_h ? (x[8] + x[9]) : x[8];
+    const double ax = x[0] - r * std::cos(angle);
+    const double ay = x[2] - r * std::sin(angle);
+    const double az = use_l_h ? (x[4] + x[10]) : x[4];
+    const double dist = std::hypot(ax, ay);
     if (dist < min_dist) {
       min_dist = dist;
-      xyz = xyza.head<3>();
-      yaw = xyza[3];
+      xyz << ax, ay, az;
+      yaw = angle;
     }
   }
-  debug_xyza = Eigen::Vector4d(xyz.x(), xyz.y(), xyz.z(), yaw);
+  if (out_xyza != nullptr) {
+    *out_xyza = Eigen::Vector4d(xyz.x(), xyz.y(), xyz.z(), yaw);
+  }
 
   auto azim = std::atan2(xyz.y(), xyz.x());
-  auto bullet_traj = tools::Trajectory(bullet_speed, min_dist, xyz.z());
+  auto bullet_traj = tools::Trajectory(bullet_speed, min_dist, xyz.z() - muzzle_height_);
   if (bullet_traj.unsolvable) throw std::runtime_error("Unsolvable bullet trajectory!");
 
   return {tools::limit_rad(azim + yaw_offset_), -bullet_traj.pitch - pitch_offset_};
 }
 
-Trajectory Planner::get_trajectory(Target & target, double yaw0, double bullet_speed)
+Trajectory Planner::get_trajectory(
+  const Eigen::VectorXd & x0, int armor_num, double yaw0, double bullet_speed)
 {
+  auto extrapolate_x = [&](double tau) -> Eigen::VectorXd {
+    Eigen::VectorXd out = x0;
+    out[0] += x0[1] * tau;
+    out[2] += x0[3] * tau;
+    out[4] += std::clamp(x0[5] * tau, -0.05, 0.05);
+    out[6] = tools::limit_rad(x0[6] + x0[7] * tau);
+    return out;
+  };
+
   Trajectory traj;
-
-  target.predict(-DT * (HALF_HORIZON + 1));
-  auto yaw_pitch_last = aim(target, bullet_speed);
-
-  target.predict(DT);  // [0] = -HALF_HORIZON * DT -> [HHALF_HORIZON] = 0
-  auto yaw_pitch = aim(target, bullet_speed);
+  auto yaw_pitch_last = aim_state(extrapolate_x(-DT * (HALF_HORIZON + 1)), armor_num, bullet_speed);
+  auto yaw_pitch = aim_state(extrapolate_x(-DT * HALF_HORIZON), armor_num, bullet_speed);
 
   for (int i = 0; i < HORIZON; i++) {
-    target.predict(DT);
-    auto yaw_pitch_next = aim(target, bullet_speed);
+    const double tau_next = DT * (i - HALF_HORIZON + 1);
+    auto yaw_pitch_next = aim_state(extrapolate_x(tau_next), armor_num, bullet_speed);
 
     auto yaw_vel = tools::limit_rad(yaw_pitch_next(0) - yaw_pitch_last(0)) / (2 * DT);
     auto pitch_vel = (yaw_pitch_next(1) - yaw_pitch_last(1)) / (2 * DT);

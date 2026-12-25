@@ -1,17 +1,19 @@
 #include <fmt/core.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <nlohmann/json.hpp>
 #include <opencv2/opencv.hpp>
 #include <thread>
 
 #include "io/camera.hpp"
 #include "io/gimbal/gimbal.hpp"
+#include "tasks/auto_aim/multithread/mt_detector.hpp"
 #include "tasks/auto_aim/planner/planner.hpp"
 #include "tasks/auto_aim/solver.hpp"
 #include "tasks/auto_aim/tracker.hpp"
-#include "tasks/auto_aim/yolo.hpp"
 #include "tools/exiter.hpp"
 #include "tools/img_tools.hpp"
 #include "tools/logger.hpp"
@@ -40,7 +42,7 @@ int main(int argc, char * argv[])
   io::Gimbal gimbal(config_path);
   io::Camera camera(config_path);
 
-  auto_aim::YOLO yolo(config_path, true);
+  auto_aim::multithread::MultiThreadDetector detector(config_path, true);
   auto_aim::Solver solver(config_path);
   auto_aim::Tracker tracker(config_path, solver);
   auto_aim::Planner planner(config_path);
@@ -49,17 +51,62 @@ int main(int argc, char * argv[])
   target_queue.push(std::nullopt);
 
   std::atomic<bool> quit = false;
+  auto detect_thread = std::thread([&]() {
+    cv::Mat cap_img;
+    std::chrono::steady_clock::time_point cap_t;
+    while (!quit && !exiter.exit()) {
+      if (!detector.wait_for_slot()) break;
+      camera.read(cap_img, cap_t);
+      if (quit || exiter.exit() || cap_img.empty()) break;
+      detector.push(std::move(cap_img), cap_t);
+    }
+  });
+
   auto plan_thread = std::thread([&]() {
     auto t0 = std::chrono::steady_clock::now();
+    constexpr auto kPeriod = 10ms;  // 100 Hz 确定性发包节拍
+    auto next_tick = std::chrono::steady_clock::now();
     uint16_t last_bullet_count = 0;
+
+    bool was_firing = false;
+    int plan_fire_off_ticks = 0;
 
     while (!quit) {
       auto target = target_queue.front();
       auto gs = gimbal.state();
       auto plan = planner.plan(target, gs.bullet_speed);
 
+      // 真机闭环开火门控（带施密特滞回 + 20ms 防频闪）：
+      // 1) 扣除约 45ms 云台稳态跟枪滞后提前量，避免误杀稳态窗口；
+      // 2) 开启/关闭采用 1.0x / 1.3x 滞回并容忍 20ms plan.fire 瞬时抖动，防止拨弹盘被频繁刹停；
+      // 3) 切板瞬间云台偏出 1.3x 窗口或 plan.fire 连续断开超过 20ms 时立即停火。
+      bool safe_fire = false;
+      if (plan.control && target.has_value() && target->is_converged()) {
+        const auto & x = target->ekf_x();
+        const double dist = std::max(std::hypot(x[0], x[2]), 0.5);
+        const double half_w = (target->armor_type == auto_aim::ArmorType::big) ? 0.115 : 0.0675;
+        const double yaw_tol_on = std::clamp(std::atan2(1.00 * half_w, dist), 0.019, 0.050);
+        const double pitch_tol_on = std::clamp(std::atan2(1.05 * 0.028, dist), 0.013, 0.034);
+        constexpr double kGimbalFollowLag = 0.045;  // s，实测云台相对 plan 的跟枪滞后
+        const double expected_yaw = tools::limit_rad(plan.yaw - plan.yaw_vel * kGimbalFollowLag);
+        const double expected_pitch = plan.pitch - plan.pitch_vel * kGimbalFollowLag;
+        const double err_y = std::abs(tools::limit_rad(gs.yaw - expected_yaw));
+        const double err_p = std::abs(gs.pitch - expected_pitch);
+
+        plan_fire_off_ticks = plan.fire ? 0 : (plan_fire_off_ticks + 1);
+        if (!was_firing) {
+          safe_fire = plan.fire && (err_y < yaw_tol_on) && (err_p < pitch_tol_on);
+        } else {
+          safe_fire =
+            (plan_fire_off_ticks <= 2) && (err_y < 1.30 * yaw_tol_on) && (err_p < 1.30 * pitch_tol_on);
+        }
+      } else {
+        plan_fire_off_ticks = 99;
+      }
+      was_firing = safe_fire;
+
       gimbal.send(
-        plan.control, plan.fire, plan.yaw, plan.yaw_vel, plan.yaw_acc, plan.pitch, plan.pitch_vel,
+        plan.control, safe_fire, plan.yaw, plan.yaw_vel, plan.yaw_acc, plan.pitch, plan.pitch_vel,
         plan.pitch_acc);
 
       auto fired = gs.bullet_count > last_bullet_count;
@@ -84,40 +131,67 @@ int main(int argc, char * argv[])
       data["plan_pitch_vel"] = plan.pitch_vel;
       data["plan_pitch_acc"] = plan.pitch_acc;
 
-      data["fire"] = plan.fire ? 1 : 0;
+      data["fire"] = safe_fire ? 1 : 0;
+      data["plan_fire"] = plan.fire ? 1 : 0;
       data["fired"] = fired ? 1 : 0;
 
       if (target.has_value()) {
-        data["target_z"] = target->ekf_x()[4];   //z
-        data["target_vz"] = target->ekf_x()[5];  //vz
-      }
-
-      if (target.has_value()) {
-        data["w"] = target->ekf_x()[7];
+        const auto & ex = target->ekf_x();
+        data["target_z"] = ex[4];
+        data["target_vz"] = ex[5];
+        data["w"] = ex[7];
+        data["r"] = ex[8];
+        data["l"] = ex[9];
+        const auto & ekf_data = target->ekf().data;
+        if (ekf_data.count("r_locked")) data["r_locked"] = ekf_data.at("r_locked");
+        if (ekf_data.count("imm_best_r")) data["imm_best_r"] = ekf_data.at("imm_best_r");
+        if (ekf_data.count("imm_best_w")) data["imm_best_w"] = ekf_data.at("imm_best_w");
       } else {
         data["w"] = 0.0;
+        data["r"] = 0.0;
+        data["l"] = 0.0;
+        data["r_locked"] = 0.0;
       }
 
       plotter.plot(data);
 
-      std::this_thread::sleep_for(10ms);
+      next_tick += kPeriod;
+      auto now = std::chrono::steady_clock::now();
+      if (now > next_tick + 20ms) next_tick = now;
+      std::this_thread::sleep_until(next_tick);
     }
   });
 
-  cv::Mat img;
-  std::chrono::steady_clock::time_point t;
+  auto fps_window_start = std::chrono::steady_clock::now();
+  int fps_frames = 0;
+  double age_sum_ms = 0.0;
+  double current_fps = 0.0;
 
   while (!exiter.exit()) {
-    camera.read(img, t);
+    auto [img, armors, t] = detector.debug_pop();
+    if (img.empty()) break;
     auto q = gimbal.q(t);
 
     solver.set_R_gimbal2world(q);
-    auto armors = yolo.detect(img);
     auto targets = tracker.track(armors, t);
     if (!targets.empty())
       target_queue.push(targets.front());
     else
       target_queue.push(std::nullopt);
+
+    const auto t_now = std::chrono::steady_clock::now();
+    fps_frames++;
+    age_sum_ms += tools::delta_time(t_now, t) * 1000.0;
+    const double fps_elapsed = tools::delta_time(t_now, fps_window_start);
+    if (fps_elapsed >= 1.0) {
+      current_fps = fps_frames / fps_elapsed;
+      tools::logger()->info(
+        "[FPS] {:.1f} fps | age: {:.1f} ms | state: {}", current_fps, age_sum_ms / fps_frames,
+        tracker.state());
+      fps_window_start = t_now;
+      fps_frames = 0;
+      age_sum_ms = 0.0;
+    }
 
     if (!targets.empty()) {
       auto target = targets.front();
@@ -130,11 +204,15 @@ int main(int argc, char * argv[])
         tools::draw_points(img, image_points, {0, 255, 0});
       }
 
-      Eigen::Vector4d aim_xyza = planner.debug_xyza;
+      Eigen::Vector4d aim_xyza = planner.get_debug_xyza();
       auto image_points =
         solver.reproject_armor(aim_xyza.head(3), aim_xyza[3], target.armor_type, target.name);
       tools::draw_points(img, image_points, {0, 0, 255});
     }
+
+    tools::draw_text(
+      img, fmt::format("FPS: {:.1f}  state: {}", current_fps, tracker.state()), {20, 40},
+      {0, 255, 255});
 
     cv::resize(img, img, {}, 0.5, 0.5);  // 显示时缩小图片尺寸
     cv::imshow("reprojection", img);
@@ -143,6 +221,8 @@ int main(int argc, char * argv[])
   }
 
   quit = true;
+  detector.stop();
+  if (detect_thread.joinable()) detect_thread.join();
   if (plan_thread.joinable()) plan_thread.join();
   gimbal.send(false, false, 0, 0, 0, 0, 0, 0);
 

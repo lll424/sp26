@@ -1,0 +1,94 @@
+# 步兵实车配置（迈德威视相机 + 二进制 Gimbal 协议 + TinyMPC Planner）
+# 配套协议文档：docs/vision_mcu_protocol.md
+# 调试命令：xmake run auto_aim_debug_mpc configs/infantry_mpc.yaml
+# 实战命令：xmake run standard_mpc configs/infantry_mpc.yaml
+enemy_color: "red"
+
+#####-----神经网络参数-----#####
+yolo_name: yolov5
+classify_model: assets/tiny_resnet.onnx
+yolo11_model_path: assets/yolo11.xml
+yolov8_model_path: assets/yolov8.xml
+yolov5_model_path: assets/yolov5.xml
+# 物理工控机核显推荐 GPU 或 MULTI:GPU,CPU；虚拟机中请改为 CPU
+device: CPU
+min_confidence: 0.6
+use_traditional: true
+
+#####-----迈德威视工业相机参数-----#####
+camera_name: "mindvision"
+exposure_ms: 10.0
+gamma: 0.5
+vid_pid: "f622:d13a"
+
+#####-----ROI-----#####
+roi:
+  x: 420
+  y: 50
+  width: 600
+  height: 600
+use_roi: false
+
+#####-----传统方法参数-----#####
+threshold: 150
+max_angle_error: 45
+min_lightbar_ratio: 1.5
+max_lightbar_ratio: 20
+min_lightbar_length: 8
+min_armor_ratio: 1
+max_armor_ratio: 5
+max_side_ratio: 2.5
+max_rectangular_error: 40
+
+#####-----tracker参数-----#####
+min_detect_count: 5
+max_temp_lost_count: 15
+outpost_max_temp_lost_count: 75
+single_armor_test: false
+
+#####-----gimbal二进制串口参数-----#####
+com_port: "/dev/serial/by-id/usb-STMicroelectronics_STM32_Virtual_ComPort_207338684D4B-if00"
+# 桌上纯相机调试可设为 true；真车上场务必改为 false 防止松线静默降级
+allow_no_serial: false
+default_bullet_speed: 25.0
+# 相机取图时间戳相对真实曝光的传输延迟补偿（ms，查姿态时自动查 t - imu_time_offset_ms）
+# 精调口诀（对静止靶快速甩枪）：若 target_yaw 往云台运动同向偏 -> 加大；往反向偏 -> 减小（支持负值）。
+imu_time_offset_ms: 6.5
+
+#####-----planner参数（TinyMPC）-----#####
+yaw_offset: 0.0        # degree，实弹标定
+pitch_offset: 0.0      # degree，实弹标定
+# 枪口相对云台坐标原点(IMU/旋转中心)的竖直偏移（m），枪口偏高为正。
+# 注意：填了 t_camera2gimbal[2]=-0.084 后，坐标原点已自动移到 IMU/云台中心（不再是相机中心），
+# 原先枪口比相机高 70mm、相机比 IMU 低 84mm -> 枪口相对 IMU 约 -0.014m（先设为 0.0，避免重复扣除 84mm）。
+muzzle_height: 0.0
+# 拨弹延迟提前量（s），对应电控收到开火指令到子弹飞出枪口的时间
+fire_delay_time: 0.02
+# 开火轨迹重合容差（rad，0.012 rad ≈ 0.69°；避免 TinyMPC 稳态微小波动导致拨弹盘频繁启停）
+fire_thresh: 0.012
+decision_speed: 7      # rad/s
+high_speed_delay_time: 0.075  # s，按实测旋转跟枪滞后校准
+low_speed_delay_time: 0.065   # s
+
+# Phase 4 用 gimbal_response_test 实测云台最大角加速度后填入（留 15%~20% 余量）
+max_yaw_acc: 35
+Q_yaw: [9e6, 0]
+R_yaw: [1]
+
+max_pitch_acc: 50
+Q_pitch: [9e6, 0]
+R_pitch: [1]
+
+#####-----工业相机标定参数（上车后请按 Phase 4 重新标定）-----#####
+R_gimbal2imubody: [1, 0, 0, 0, 1, 0, 0, 0, 1]
+camera_matrix: [1757.35, 0, 639.50, 0, 1754.99, 511.50, 0, 0, 1]
+distort_coeffs: [-0.0369, -0.2629, 0.00549, -0.00169, 1.609]
+R_camera2gimbal: [0, 0, 1, -1, 0, 0, 0, -1, 0]
+# 相机光心相对 IMU/云台旋转中心的位置（m）：[前正后负, 左正右负, 上正下负]
+# 实测：向前 124mm (+0.124)，向下 84mm (-0.084)
+t_camera2gimbal: [0.124, 0.0, -0.084]
+
+#####-----打符参数（standard_mpc 启动必需）-----#####
+model: "assets/yolo11_buff_int8.xml"
+fire_gap_time: 0.700
+predict_time: 0.120

@@ -1,6 +1,10 @@
 #include "gimbal.hpp"
 
-#include "tools/crc.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
 #include "tools/logger.hpp"
 #include "tools/math_tools.hpp"
 #include "tools/yaml.hpp"
@@ -11,26 +15,59 @@ Gimbal::Gimbal(const std::string & config_path)
 {
   auto yaml = tools::load(config_path);
   auto com_port = tools::read<std::string>(yaml, "com_port");
+  const bool allow_no_serial =
+    yaml["allow_no_serial"] ? yaml["allow_no_serial"].as<bool>() : false;
+  const float default_bullet_speed =
+    yaml["default_bullet_speed"] ? yaml["default_bullet_speed"].as<float>() : 25.0f;
+  if (yaml["imu_time_offset_ms"]) {
+    imu_time_offset_ms_ = yaml["imu_time_offset_ms"].as<double>();
+  }
+
+  auto enter_mock = [&](const std::string & reason) {
+    mock_mode_ = true;
+    mode_ = GimbalMode::AUTO_AIM;
+    state_.bullet_speed = default_bullet_speed;
+    tools::logger()->warn(
+      "[Gimbal] {} -> 纯相机无串口模式已启用（固定单位四元数，默认 AUTO_AIM，默认弹速 {:.2f} m/s，不发送串口）",
+      reason, default_bullet_speed);
+  };
+
+  if (com_port.empty() || com_port == "mock" || com_port == "none") {
+    enter_mock("com_port=" + com_port);
+    return;
+  }
 
   try {
     serial_.setPort(com_port);
+    serial_.setBaudrate(115200);
+    auto timeout = serial::Timeout::simpleTimeout(5);
+    serial_.setTimeout(timeout);
     serial_.open();
   } catch (const std::exception & e) {
+    if (allow_no_serial) {
+      enter_mock("串口 " + com_port + " 不可用 (" + e.what() + ")");
+      return;
+    }
     tools::logger()->error("[Gimbal] Failed to open serial: {}", e.what());
     exit(1);
   }
 
   thread_ = std::thread(&Gimbal::read_thread, this);
 
-  queue_.pop();
-  tools::logger()->info("[Gimbal] First q received.");
+  {
+    std::unique_lock<std::mutex> lk(rx_mutex_);
+    rx_cv_.wait(lk, [this] { return !rx_history_.empty() || quit_.load(); });
+  }
+  tools::logger()->info(
+    "[Gimbal] First q received. (imu_time_offset_ms={:.1f} ms)", imu_time_offset_ms_);
 }
 
 Gimbal::~Gimbal()
 {
   quit_ = true;
+  rx_cv_.notify_all();
   if (thread_.joinable()) thread_.join();
-  serial_.close();
+  if (!mock_mode_ && serial_.isOpen()) serial_.close();
 }
 
 GimbalMode Gimbal::mode() const
@@ -63,31 +100,50 @@ std::string Gimbal::str(GimbalMode mode) const
 
 Eigen::Quaterniond Gimbal::q(std::chrono::steady_clock::time_point t)
 {
-  while (true) {
-    auto [q_a, t_a] = queue_.pop();
-    auto [q_b, t_b] = queue_.front();
-    auto t_ab = tools::delta_time(t_a, t_b);
-    auto t_ac = tools::delta_time(t_a, t);
-    auto k = t_ac / t_ab;
-    Eigen::Quaterniond q_c = q_a.slerp(k, q_b).normalized();
-    if (t < t_a) return q_c;
-    if (!(t_a < t && t <= t_b)) continue;
+  if (mock_mode_) return Eigen::Quaterniond::Identity();
 
-    return q_c;
+  // 补偿相机取图时间戳相对真实曝光的传输延迟：查 t - imu_time_offset_ms
+  const auto offset_us =
+    std::chrono::microseconds(static_cast<int64_t>(std::llround(imu_time_offset_ms_ * 1000.0)));
+  const auto t_query = t - offset_us;
+
+  // 非破坏性滑窗二分 SLERP：避免旧版 pop() 抽空/溢出丢包及同时间戳除零问题
+  std::lock_guard<std::mutex> lk(rx_mutex_);
+  if (rx_history_.empty()) return Eigen::Quaterniond::Identity();
+
+  if (t_query <= rx_history_.front().timestamp) {
+    return rx_history_.front().q;
   }
+  if (t_query >= rx_history_.back().timestamp) {
+    return rx_history_.back().q;
+  }
+
+  auto it = std::lower_bound(
+    rx_history_.begin(), rx_history_.end(), t_query,
+    [](const ImuSample & item, const std::chrono::steady_clock::time_point & tp) {
+      return item.timestamp < tp;
+    });
+
+  if (it == rx_history_.begin()) return it->q;
+  const auto & b = *it;
+  const auto & a = *std::prev(it);
+  const double t_ab = std::chrono::duration<double>(b.timestamp - a.timestamp).count();
+  if (t_ab <= 1e-9) return b.q;
+
+  const double k = std::clamp(
+    std::chrono::duration<double>(t_query - a.timestamp).count() / t_ab, 0.0, 1.0);
+  return a.q.slerp(k, b.q).normalized();
 }
 
 void Gimbal::send(io::VisionToGimbal VisionToGimbal)
 {
+  if (mock_mode_) return;
+  tx_data_.head = 's';
   tx_data_.mode = VisionToGimbal.mode;
   tx_data_.yaw = VisionToGimbal.yaw;
   tx_data_.yaw_vel = VisionToGimbal.yaw_vel;
-  tx_data_.yaw_acc = VisionToGimbal.yaw_acc;
   tx_data_.pitch = VisionToGimbal.pitch;
   tx_data_.pitch_vel = VisionToGimbal.pitch_vel;
-  tx_data_.pitch_acc = VisionToGimbal.pitch_acc;
-  tx_data_.crc16 = tools::get_crc16(
-    reinterpret_cast<uint8_t *>(&tx_data_), sizeof(tx_data_) - sizeof(tx_data_.crc16));
 
   try {
     serial_.write(reinterpret_cast<uint8_t *>(&tx_data_), sizeof(tx_data_));
@@ -97,18 +153,16 @@ void Gimbal::send(io::VisionToGimbal VisionToGimbal)
 }
 
 void Gimbal::send(
-  bool control, bool fire, float yaw, float yaw_vel, float yaw_acc, float pitch, float pitch_vel,
-  float pitch_acc)
+  bool control, bool fire, float yaw, float yaw_vel, float /*yaw_acc*/, float pitch,
+  float pitch_vel, float /*pitch_acc*/)
 {
+  if (mock_mode_) return;
+  tx_data_.head = 's';
   tx_data_.mode = control ? (fire ? 2 : 1) : 0;
   tx_data_.yaw = yaw;
   tx_data_.yaw_vel = yaw_vel;
-  tx_data_.yaw_acc = yaw_acc;
   tx_data_.pitch = pitch;
   tx_data_.pitch_vel = pitch_vel;
-  tx_data_.pitch_acc = pitch_acc;
-  tx_data_.crc16 = tools::get_crc16(
-    reinterpret_cast<uint8_t *>(&tx_data_), sizeof(tx_data_) - sizeof(tx_data_.crc16));
 
   try {
     serial_.write(reinterpret_cast<uint8_t *>(&tx_data_), sizeof(tx_data_));
@@ -132,65 +186,151 @@ void Gimbal::read_thread()
   tools::logger()->info("[Gimbal] read_thread started.");
   int error_count = 0;
 
+  constexpr size_t kPktSize = sizeof(GimbalToVision);
+  std::vector<uint8_t> buf;
+  buf.reserve(256);
+  std::vector<GimbalToVision> batch;
+  batch.reserve(16);
+  uint8_t tmp[64];
+
+  bool has_last_ypr = false;
+  double last_yaw = 0.0;
+  double last_pitch = 0.0;
+  auto last_t = std::chrono::steady_clock::now();
+
   while (!quit_) {
-    if (error_count > 5000) {
+    if (error_count > 1000) {
       error_count = 0;
+      buf.clear();
       tools::logger()->warn("[Gimbal] Too many errors, attempting to reconnect...");
       reconnect();
       continue;
     }
 
-    if (!read(reinterpret_cast<uint8_t *>(&rx_data_), sizeof(rx_data_.head))) {
+    size_t nread = 0;
+    try {
+      const size_t avail = serial_.available();
+      const size_t want = (avail > 0) ? std::min(avail, sizeof(tmp)) : kPktSize;
+      nread = serial_.read(tmp, want);
+    } catch (const std::exception & e) {
       error_count++;
       continue;
     }
 
-    if (rx_data_.head[0] != 'S' || rx_data_.head[1] != 'P') continue;
-
-    auto t = std::chrono::steady_clock::now();
-
-    if (!read(
-          reinterpret_cast<uint8_t *>(&rx_data_) + sizeof(rx_data_.head),
-          sizeof(rx_data_) - sizeof(rx_data_.head))) {
+    if (nread == 0) {
       error_count++;
       continue;
     }
 
-    if (!tools::check_crc16(reinterpret_cast<uint8_t *>(&rx_data_), sizeof(rx_data_))) {
-      tools::logger()->debug("[Gimbal] CRC16 check failed.");
-      continue;
+    const auto t_now = std::chrono::steady_clock::now();
+    buf.insert(buf.end(), tmp, tmp + nread);
+    if (buf.size() > 512) {
+      buf.erase(buf.begin(), buf.end() - 256);
     }
 
+    batch.clear();
+    while (buf.size() >= kPktSize) {
+      // 滑窗查找单字节帧头 's'
+      size_t head_pos = 0;
+      while (head_pos < buf.size() && buf[head_pos] != static_cast<uint8_t>('s')) {
+        ++head_pos;
+      }
+      if (head_pos > 0) {
+        buf.erase(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(head_pos));
+      }
+      if (buf.size() < kPktSize) break;
+
+      GimbalToVision pkt;
+      std::memcpy(&pkt, buf.data(), kPktSize);
+
+      // 多重软校验：过滤浮点载荷里偶发出现的假 's' (0x73) 字节，确保滑窗自动同步
+      const bool mode_ok = (pkt.mode <= 3U);
+      const bool finite_ok = std::isfinite(pkt.q[0]) && std::isfinite(pkt.q[1]) &&
+                             std::isfinite(pkt.q[2]) && std::isfinite(pkt.q[3]) &&
+                             std::isfinite(pkt.bullet_speed);
+      const double q_norm2 = static_cast<double>(pkt.q[0]) * pkt.q[0] +
+                             static_cast<double>(pkt.q[1]) * pkt.q[1] +
+                             static_cast<double>(pkt.q[2]) * pkt.q[2] +
+                             static_cast<double>(pkt.q[3]) * pkt.q[3];
+      const bool q_ok = finite_ok && (q_norm2 > 0.90 && q_norm2 < 1.10);
+      const bool speed_ok = finite_ok && (pkt.bullet_speed >= 0.0f && pkt.bullet_speed <= 40.0f);
+
+      if (!mode_ok || !q_ok || !speed_ok) {
+        // 假帧头：左移 1 字节继续滑窗
+        buf.erase(buf.begin());
+        continue;
+      }
+
+      buf.erase(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(kPktSize));
+      batch.push_back(pkt);
+    }
+
+    if (batch.empty()) continue;
     error_count = 0;
-    Eigen::Quaterniond q(rx_data_.q[0], rx_data_.q[1], rx_data_.q[2], rx_data_.q[3]);
-    queue_.push({q, t});
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    // 突发合包时按 500Hz(2ms) 向前均匀回推时间轴，保持时间戳严格单调、SLERP 平滑无台阶
+    constexpr auto kNominalStep = std::chrono::microseconds(2000);
+    constexpr auto kMinStep = std::chrono::microseconds(100);
+    const size_t n_batch = batch.size();
+    for (size_t i = 0; i < n_batch; ++i) {
+      const auto & pkt = batch[i];
+      auto t_pkt = t_now - kNominalStep * static_cast<int64_t>(n_batch - 1 - i);
+      if (has_last_ypr && t_pkt <= last_t) {
+        t_pkt = last_t + kMinStep;
+      }
 
-    state_.yaw = rx_data_.yaw;
-    state_.yaw_vel = rx_data_.yaw_vel;
-    state_.pitch = rx_data_.pitch;
-    state_.pitch_vel = rx_data_.pitch_vel;
-    state_.bullet_speed = rx_data_.bullet_speed;
-    state_.bullet_count = rx_data_.bullet_count;
+      rx_data_ = pkt;
+      Eigen::Quaterniond q(pkt.q[0], pkt.q[1], pkt.q[2], pkt.q[3]);
+      q.normalize();
 
-    switch (rx_data_.mode) {
-      case 0:
-        mode_ = GimbalMode::IDLE;
-        break;
-      case 1:
-        mode_ = GimbalMode::AUTO_AIM;
-        break;
-      case 2:
-        mode_ = GimbalMode::SMALL_BUFF;
-        break;
-      case 3:
-        mode_ = GimbalMode::BIG_BUFF;
-        break;
-      default:
-        mode_ = GimbalMode::IDLE;
-        tools::logger()->warn("[Gimbal] Invalid mode: {}", rx_data_.mode);
-        break;
+      {
+        std::lock_guard<std::mutex> lk(rx_mutex_);
+        const bool was_empty = rx_history_.empty();
+        rx_history_.push_back({q, t_pkt});
+        while (rx_history_.size() > 1024) rx_history_.pop_front();
+        if (was_empty) rx_cv_.notify_all();
+      }
+
+      const Eigen::Vector3d ypr = tools::eulers(q, 2, 1, 0);
+      double yaw_vel = 0.0;
+      double pitch_vel = 0.0;
+      if (has_last_ypr) {
+        const double dt = tools::delta_time(t_pkt, last_t);
+        if (dt > 1e-4 && dt < 0.2) {
+          yaw_vel = tools::limit_rad(ypr[0] - last_yaw) / dt;
+          pitch_vel = (ypr[1] - last_pitch) / dt;
+        }
+      }
+      last_yaw = ypr[0];
+      last_pitch = ypr[1];
+      last_t = t_pkt;
+      has_last_ypr = true;
+
+      std::lock_guard<std::mutex> lock(mutex_);
+      state_.yaw = static_cast<float>(ypr[0]);
+      state_.yaw_vel = static_cast<float>(yaw_vel);
+      state_.pitch = static_cast<float>(ypr[1]);
+      state_.pitch_vel = static_cast<float>(pitch_vel);
+      state_.bullet_speed = pkt.bullet_speed;
+      state_.bullet_count = 0;
+
+      switch (pkt.mode) {
+        case 0:
+          mode_ = GimbalMode::IDLE;
+          break;
+        case 1:
+          mode_ = GimbalMode::AUTO_AIM;
+          break;
+        case 2:
+          mode_ = GimbalMode::SMALL_BUFF;
+          break;
+        case 3:
+          mode_ = GimbalMode::BIG_BUFF;
+          break;
+        default:
+          mode_ = GimbalMode::IDLE;
+          break;
+      }
     }
   }
 
@@ -210,7 +350,10 @@ void Gimbal::reconnect()
 
     try {
       serial_.open();  // 尝试重新打开
-      queue_.clear();
+      {
+        std::lock_guard<std::mutex> lk(rx_mutex_);
+        rx_history_.clear();
+      }
       tools::logger()->info("[Gimbal] Reconnected serial successfully.");
       break;
     } catch (const std::exception & e) {

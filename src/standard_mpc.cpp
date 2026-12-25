@@ -1,12 +1,16 @@
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <opencv2/opencv.hpp>
 #include <thread>
 
 #include "io/camera.hpp"
 #include "io/dm_imu/dm_imu.hpp"
+#include "io/gimbal/gimbal.hpp"
 #include "tasks/auto_aim/aimer.hpp"
 #include "tasks/auto_aim/multithread/commandgener.hpp"
 #include "tasks/auto_aim/multithread/mt_detector.hpp"
+#include "tasks/auto_aim/planner/planner.hpp"
 #include "tasks/auto_aim/shooter.hpp"
 #include "tasks/auto_aim/solver.hpp"
 #include "tasks/auto_aim/tracker.hpp"
@@ -44,7 +48,7 @@ int main(int argc, char * argv[])
   io::Gimbal gimbal(config_path);
   io::Camera camera(config_path);
 
-  auto_aim::YOLO yolo(config_path, true);
+  auto_aim::multithread::MultiThreadDetector detector(config_path);
   auto_aim::Solver solver(config_path);
   auto_aim::Tracker tracker(config_path, solver);
   auto_aim::Planner planner(config_path);
@@ -67,9 +71,27 @@ int main(int argc, char * argv[])
   std::atomic<io::GimbalMode> mode{io::GimbalMode::IDLE};
   auto last_mode{io::GimbalMode::IDLE};
 
+  auto detect_thread = std::thread([&]() {
+    cv::Mat cap_img;
+    std::chrono::steady_clock::time_point cap_t;
+    while (!quit && !exiter.exit()) {
+      if (mode.load() == io::GimbalMode::AUTO_AIM) {
+        if (!detector.wait_for_slot()) break;
+        camera.read(cap_img, cap_t);
+        if (quit || exiter.exit() || cap_img.empty()) break;
+        detector.push(std::move(cap_img), cap_t);
+      } else {
+        std::this_thread::sleep_for(5ms);
+      }
+    }
+  });
+
   auto plan_thread = std::thread([&]() {
-    auto t0 = std::chrono::steady_clock::now();
-    uint16_t last_bullet_count = 0;
+    constexpr auto kPeriod = 10ms;  // 100 Hz 确定性发包节拍
+    auto next_tick = std::chrono::steady_clock::now();
+
+    bool was_firing = false;
+    int plan_fire_off_ticks = 0;
 
     while (!quit) {
       if (!target_queue.empty() && mode == io::GimbalMode::AUTO_AIM) {
@@ -77,15 +99,52 @@ int main(int argc, char * argv[])
         auto gs = gimbal.state();
         auto plan = planner.plan(target, gs.bullet_speed);
 
+        // 真机闭环开火门控（带施密特滞回 + 20ms 防频闪，避免拨弹盘频繁刹停掉射频）
+        bool safe_fire = false;
+        if (plan.control && target.has_value() && target->is_converged()) {
+          const auto & x = target->ekf_x();
+          const double dist = std::max(std::hypot(x[0], x[2]), 0.5);
+          const double half_w = (target->armor_type == auto_aim::ArmorType::big) ? 0.115 : 0.0675;
+          const double yaw_tol_on = std::clamp(std::atan2(1.00 * half_w, dist), 0.019, 0.050);
+          const double pitch_tol_on = std::clamp(std::atan2(1.05 * 0.028, dist), 0.013, 0.034);
+          constexpr double kGimbalFollowLag = 0.045;
+          const double expected_yaw = tools::limit_rad(plan.yaw - plan.yaw_vel * kGimbalFollowLag);
+          const double expected_pitch = plan.pitch - plan.pitch_vel * kGimbalFollowLag;
+          const double err_y = std::abs(tools::limit_rad(gs.yaw - expected_yaw));
+          const double err_p = std::abs(gs.pitch - expected_pitch);
+
+          plan_fire_off_ticks = plan.fire ? 0 : (plan_fire_off_ticks + 1);
+          if (!was_firing) {
+            safe_fire = plan.fire && (err_y < yaw_tol_on) && (err_p < pitch_tol_on);
+          } else {
+            safe_fire =
+              (plan_fire_off_ticks <= 2) && (err_y < 1.30 * yaw_tol_on) && (err_p < 1.30 * pitch_tol_on);
+          }
+        } else {
+          plan_fire_off_ticks = 99;
+        }
+        was_firing = safe_fire;
+
         gimbal.send(
-          plan.control, plan.fire, plan.yaw, plan.yaw_vel, plan.yaw_acc, plan.pitch, plan.pitch_vel,
+          plan.control, safe_fire, plan.yaw, plan.yaw_vel, plan.yaw_acc, plan.pitch, plan.pitch_vel,
           plan.pitch_acc);
 
-        std::this_thread::sleep_for(10ms);
-      } else
-        std::this_thread::sleep_for(200ms);
+        next_tick += kPeriod;
+        auto now = std::chrono::steady_clock::now();
+        if (now > next_tick + 20ms) next_tick = now;
+        std::this_thread::sleep_until(next_tick);
+      } else {
+        was_firing = false;
+        plan_fire_off_ticks = 99;
+        std::this_thread::sleep_for(20ms);
+        next_tick = std::chrono::steady_clock::now();
+      }
     }
   });
+
+  auto fps_window_start = std::chrono::steady_clock::now();
+  int fps_frames = 0;
+  double age_sum_ms = 0.0;
 
   while (!exiter.exit()) {
     mode = gimbal.mode();
@@ -95,25 +154,41 @@ int main(int argc, char * argv[])
       last_mode = mode.load();
     }
 
-    camera.read(img, t);
-    auto q = gimbal.q(t);
-    auto gs = gimbal.state();
-    recorder.record(img, q, t);
-    solver.set_R_gimbal2world(q);
-
-    /// 自瞄
+    /// 自瞄（多线程异步推理）
     if (mode.load() == io::GimbalMode::AUTO_AIM) {
-      auto armors = yolo.detect(img);
-      auto targets = tracker.track(armors, t);
+      auto [det_img, armors, det_t] = detector.debug_pop();
+      if (det_img.empty()) break;
+      auto q_aim = gimbal.q(det_t);
+      recorder.record(det_img, q_aim, det_t);
+      solver.set_R_gimbal2world(q_aim);
+
+      auto targets = tracker.track(armors, det_t);
       if (!targets.empty())
         target_queue.push(targets.front());
       else
         target_queue.push(std::nullopt);
+
+      const auto t_now = std::chrono::steady_clock::now();
+      fps_frames++;
+      age_sum_ms += tools::delta_time(t_now, det_t) * 1000.0;
+      const double fps_elapsed = tools::delta_time(t_now, fps_window_start);
+      if (fps_elapsed >= 1.0) {
+        tools::logger()->info(
+          "[FPS] {:.1f} fps | age: {:.1f} ms | state: {}", fps_frames / fps_elapsed,
+          age_sum_ms / fps_frames, tracker.state());
+        fps_window_start = t_now;
+        fps_frames = 0;
+        age_sum_ms = 0.0;
+      }
     }
 
     /// 打符
     else if (mode.load() == io::GimbalMode::SMALL_BUFF || mode.load() == io::GimbalMode::BIG_BUFF) {
-      buff_solver.set_R_gimbal2world(q);
+      camera.read(img, t);
+      auto q_buff = gimbal.q(t);
+      auto gs = gimbal.state();
+      recorder.record(img, q_buff, t);
+      buff_solver.set_R_gimbal2world(q_buff);
 
       auto power_runes = buff_detector.detect(img);
 
@@ -133,11 +208,15 @@ int main(int argc, char * argv[])
         buff_plan.control, buff_plan.fire, buff_plan.yaw, buff_plan.yaw_vel, buff_plan.yaw_acc,
         buff_plan.pitch, buff_plan.pitch_vel, buff_plan.pitch_acc);
 
-    } else
+    } else {
       gimbal.send(false, false, 0, 0, 0, 0, 0, 0);
+      std::this_thread::sleep_for(5ms);
+    }
   }
 
   quit = true;
+  detector.stop();
+  if (detect_thread.joinable()) detect_thread.join();
   if (plan_thread.joinable()) plan_thread.join();
   gimbal.send(false, false, 0, 0, 0, 0, 0, 0);
 
