@@ -140,6 +140,7 @@ PureM1Detector::PureM1Detector(const std::string & config_path, bool debug) : de
     K_.fy = cv_vec[4];
     K_.cy = cv_vec[5];
   }
+  K_.k1 = K_.k2 = K_.p1 = K_.p2 = K_.k3 = 0.0;
   if (yaml["distort_coeffs"] && yaml["distort_coeffs"].size() >= 4) {
     const auto dv = yaml["distort_coeffs"].as<std::vector<double>>();
     K_.k1 = dv.size() > 0 ? dv[0] : 0.0;
@@ -189,8 +190,24 @@ void PureM1Detector::stop()
 bool PureM1Detector::wait_for_slot() const
 {
   std::unique_lock<std::mutex> lk(in_mtx_);
-  slot_cv_.wait(lk, [this] { return stopped_ || !has_pending_; });
+  slot_cv_.wait(lk, [this] { return stopped_ || (!has_pending_ && !worker_busy_); });
   return !stopped_;
+}
+
+void PureM1Detector::flush()
+{
+  {
+    std::lock_guard<std::mutex> lk1(in_mtx_);
+    pending_img_.release();
+    has_pending_ = false;
+  }
+  {
+    std::lock_guard<std::mutex> lk2(out_mtx_);
+    out_img_.release();
+    out_dets_.clear();
+    has_output_ = false;
+  }
+  slot_cv_.notify_all();
 }
 
 void PureM1Detector::push(cv::Mat img, std::chrono::steady_clock::time_point t)
@@ -218,6 +235,23 @@ bool PureM1Detector::pop_detections(
   t_out = out_t_;
   has_output_ = false;
   return true;
+}
+
+PureM1Detector::PopStatus PureM1Detector::pop_detections_for(
+  cv::Mat & img_out, std::vector<tav_pose::Detection> & dets_out,
+  std::chrono::steady_clock::time_point & t_out, int timeout_ms)
+{
+  std::unique_lock<std::mutex> lk(out_mtx_);
+  if (!out_cv_.wait_for(
+        lk, std::chrono::milliseconds(timeout_ms), [this] { return has_output_ || stopped_; })) {
+    return PopStatus::Timeout;
+  }
+  if (!has_output_) return PopStatus::Stopped;
+  img_out = std::move(out_img_);
+  dets_out = std::move(out_dets_);
+  t_out = out_t_;
+  has_output_ = false;
+  return PopStatus::Ok;
 }
 
 void PureM1Detector::ensure_undistort_maps(const cv::Size & sz)
@@ -257,24 +291,37 @@ void PureM1Detector::worker_loop()
     }
     slot_cv_.notify_one();
 
-    cv::Mat bgr = maybe_undistort(raw_img);
-    std::vector<tav_pose::Detection> dets = detector_->detect(bgr);
-
-    {
-      std::lock_guard<std::mutex> lk(out_mtx_);
-      if (!stopped_) {
-        out_img_ = std::move(bgr);
-        out_dets_ = std::move(dets);
-        out_t_ = t;
-        has_output_ = true;
-      }
+    cv::Mat bgr;
+    std::vector<tav_pose::Detection> dets;
+    bool ok = false;
+    try {
+      bgr = maybe_undistort(raw_img);
+      dets = detector_->detect(bgr);
+      ok = true;
+    } catch (const std::exception & e) {
+      tools::logger()->warn("[PureM1Detector] worker exception: {}", e.what());
+    } catch (...) {
+      tools::logger()->warn("[PureM1Detector] worker unknown exception");
     }
-    out_cv_.notify_one();
+
+    if (ok) {
+      {
+        std::lock_guard<std::mutex> lk(out_mtx_);
+        if (!stopped_) {
+          out_img_ = std::move(bgr);
+          out_dets_ = std::move(dets);
+          out_t_ = t;
+          has_output_ = true;
+        }
+      }
+      out_cv_.notify_one();
+    }
 
     {
       std::lock_guard<std::mutex> lk(in_mtx_);
       worker_busy_ = false;
     }
+    slot_cv_.notify_one();
   }
 }
 
@@ -332,50 +379,91 @@ bool PureM1Detector::world_armor_to_m1_camera_pose(
   return std::isfinite(proj_center_out.x) && std::isfinite(proj_center_out.y);
 }
 
-Color PureM1Detector::infer_lightbar_color(const cv::Mat & bgr, const cv::Rect2f & box) const
+Color PureM1Detector::infer_lightbar_color(
+  const cv::Mat & bgr, const cv::Rect2f & box, const std::vector<cv::Point2f> & pts4,
+  ArmorType type) const
 {
   if (color_mode_ == "force_enemy") return enemy_color_;
   if (color_mode_ == "red") return Color::red;
   if (color_mode_ == "blue") return Color::blue;
 
-  if (bgr.empty() || bgr.channels() < 3) {
+  if (bgr.empty() || bgr.type() != CV_8UC3) {
     return fallback_to_enemy_color_ ? enemy_color_ : Color::extinguish;
   }
 
   const int W = bgr.cols;
   const int H = bgr.rows;
-  const float bw = std::max(8.0f, box.width);
-  const float bh = std::max(8.0f, box.height);
-  const int y0 = std::clamp(static_cast<int>(std::floor(box.y + 0.08f * bh)), 0, H - 1);
-  const int y1 = std::clamp(static_cast<int>(std::ceil(box.y + 0.92f * bh)), y0 + 1, H);
-
-  const int lx0 = std::clamp(static_cast<int>(std::floor(box.x - 0.65f * bw)), 0, W);
-  const int lx1 = std::clamp(static_cast<int>(std::ceil(box.x + 0.05f * bw)), 0, W);
-  const int rx0 = std::clamp(static_cast<int>(std::floor(box.x + bw)), 0, W);
-  const int rx1 = std::clamp(static_cast<int>(std::ceil(box.x + bw + 0.65f * bw)), 0, W);
-
-  const std::array<cv::Rect, 2> rois = {
-    cv::Rect(lx0, y0, std::max(0, lx1 - lx0), y1 - y0),
-    cv::Rect(rx0, y0, std::max(0, rx1 - rx0), y1 - y0),
-  };
-
   long long red_sum = 0;
   long long blue_sum = 0;
   int bright_cnt = 0;
-  for (const auto & r : rois) {
-    if (r.width <= 0 || r.height <= 0) continue;
-    const cv::Mat patch = bgr(r);
-    for (int py = 0; py < patch.rows; ++py) {
-      const cv::Vec3b * row = patch.ptr<cv::Vec3b>(py);
-      for (int px = 0; px < patch.cols; ++px) {
-        const int b = row[px][0];
-        const int g = row[px][1];
-        const int rd = row[px][2];
-        if (std::max({b, g, rd}) < 110) continue;
-        if (std::abs(rd - b) < 12) continue;
-        red_sum += rd;
-        blue_sum += b;
-        bright_cnt++;
+
+  auto accumulate_pixel = [&](int x, int y) {
+    if (x < 0 || x >= W || y < 0 || y >= H) return;
+    const cv::Vec3b & px = bgr.at<cv::Vec3b>(y, x);
+    const int b = px[0];
+    const int g = px[1];
+    const int rd = px[2];
+    if (std::max({b, g, rd}) < 110) return;
+    if (std::abs(rd - b) < 12) return;
+    red_sum += rd;
+    blue_sum += b;
+    bright_cnt++;
+  };
+
+  // 优先沿 Pure-M1 6DoF 精确重投影出的左右灯条线段采样（覆盖 1 号大装甲板 ±115mm 与斜角板）
+  if (pts4.size() == 4) {
+    const std::array<std::pair<cv::Point2f, cv::Point2f>, 2> segs = {
+      std::make_pair(pts4[0], pts4[3]),
+      std::make_pair(pts4[1], pts4[2]),
+    };
+    const float armor_px_w = std::hypot(pts4[1].x - pts4[0].x, pts4[1].y - pts4[0].y);
+    const int half_strip = std::clamp(static_cast<int>(std::round(armor_px_w * 0.08f)), 2, 7);
+    constexpr int kSteps = 12;
+    for (const auto & [p0, p1] : segs) {
+      if (!std::isfinite(p0.x) || !std::isfinite(p0.y) || !std::isfinite(p1.x) || !std::isfinite(p1.y))
+        continue;
+      const float dx = p1.x - p0.x;
+      const float dy = p1.y - p0.y;
+      const float len = std::hypot(dx, dy);
+      if (len < 2.0f) continue;
+      const float nx = -dy / len;
+      const float ny = dx / len;
+      for (int s = 1; s < kSteps; ++s) {
+        const float u = static_cast<float>(s) / static_cast<float>(kSteps);
+        const float cx = p0.x + dx * u;
+        const float cy = p0.y + dy * u;
+        for (int off = -half_strip; off <= half_strip; ++off) {
+          accumulate_pixel(
+            static_cast<int>(std::round(cx + nx * off)),
+            static_cast<int>(std::round(cy + ny * off)));
+        }
+      }
+    }
+  }
+
+  // 若灯条线段采样像素不足，按大小装甲板几何比例做兜底侧框采样
+  if (bright_cnt < 6) {
+    const float bw = std::max(8.0f, box.width);
+    const float bh = std::max(8.0f, box.height);
+    const float near_m = (type == ArmorType::big) ? 0.45f : 0.10f;
+    const float far_m = (type == ArmorType::big) ? 2.30f : 1.15f;
+    const int y0 = std::clamp(static_cast<int>(std::floor(box.y + 0.08f * bh)), 0, H - 1);
+    const int y1 = std::clamp(static_cast<int>(std::ceil(box.y + 0.92f * bh)), y0 + 1, H);
+    const int lx0 = std::clamp(static_cast<int>(std::floor(box.x - far_m * bw)), 0, W);
+    const int lx1 = std::clamp(static_cast<int>(std::ceil(box.x - near_m * bw)), 0, W);
+    const int rx0 = std::clamp(static_cast<int>(std::floor(box.x + bw + near_m * bw)), 0, W);
+    const int rx1 = std::clamp(static_cast<int>(std::ceil(box.x + bw + far_m * bw)), 0, W);
+
+    const std::array<cv::Rect, 2> rois = {
+      cv::Rect(lx0, y0, std::max(0, lx1 - lx0), y1 - y0),
+      cv::Rect(rx0, y0, std::max(0, rx1 - rx0), y1 - y0),
+    };
+    for (const auto & r : rois) {
+      if (r.width <= 0 || r.height <= 0) continue;
+      for (int py = r.y; py < r.y + r.height; ++py) {
+        for (int px = r.x; px < r.x + r.width; ++px) {
+          accumulate_pixel(px, py);
+        }
       }
     }
   }
@@ -439,6 +527,10 @@ std::list<Armor> PureM1Detector::solve_poses(
   const Eigen::Matrix3d & R_gimbal2world, std::optional<ArmorName> prior_name,
   const std::vector<Eigen::Vector4d> * prior_xyza)
 {
+  last_diag_ = FrameDiag{};
+  last_diag_.raw_dets = static_cast<int>(dets.size());
+  if (!dets.empty()) last_diag_.last_cls_id = dets.front().cls_id;
+
   std::list<Armor> out;
   if (img.empty() || dets.empty()) {
     // 即使本帧无检出，仍需老化短时先验缓存
@@ -571,6 +663,8 @@ std::list<Armor> PureM1Detector::solve_poses(
 
   std::vector<CachedPosePrior> next_cache;
   next_cache.reserve(dets.size() + cached_priors_.size());
+  double dist_sum_m = 0.0;
+  int dist_cnt = 0;
 
   for (size_t i = 0; i < dets.size(); ++i) {
     const auto & det = dets[i];
@@ -582,16 +676,17 @@ std::list<Armor> PureM1Detector::solve_poses(
     map_class_to_armor(det.cls_id, det.cls_name, one_as_big_, aname, atype, aprio);
 
     // 物理俯仰角（+15° 地面板 / -15° 前哨）消除平面 IPPE 镜像翻支
+    // 注意：使用配置的 m1_min_edge_frac_ 而非写死 0.45，避免 4m 远距时镜像消歧被静默跳过
+    const double exp_pit = (aname == ArmorName::outpost) ? -15.0 : 15.0;
     if (m1.valid && m1.has_alt && has_cam2gimbal_) {
       const bool alt_fit_ok =
-        (m1.alt_edge_frac >= std::max(0.45, m1.edge_frac - 0.15)) &&
-        (m1.alt_edge_med_px <= std::max(1.8, m1.edge_med_px + 0.55)) &&
+        (m1.alt_edge_frac >= std::max(m1_min_edge_frac_, m1.edge_frac - 0.15)) &&
+        (m1.alt_edge_med_px <= std::max(m1_max_edge_med_px_, m1.edge_med_px + 0.55)) &&
         (m1.alt_phot_contrast >= 0.60 * std::max(m1.phot_contrast, 1.0));
       if (alt_fit_ok) {
-        const double exp_pit = (aname == ArmorName::outpost) ? -15.0 : 15.0;
         const double err0 = pitch_roll_err_deg(m1.rvec, exp_pit);
         const double err1 = pitch_roll_err_deg(m1.alt_rvec, exp_pit);
-        if (err1 + 6.0 < err0) {
+        if (err1 + 5.0 < err0) {
           std::swap(m1.rvec, m1.alt_rvec);
           std::swap(m1.tvec, m1.alt_tvec);
           std::swap(m1.edge_med_px, m1.alt_edge_med_px);
@@ -599,6 +694,7 @@ std::list<Armor> PureM1Detector::solve_poses(
           std::swap(m1.phot_contrast, m1.alt_phot_contrast);
           m1.euler_yxz_deg = tav_pose::SparseEdgePoseSolver::rvec_to_euler_yxz_deg(m1.rvec);
           m1.mirror_gap = -m1.mirror_gap;
+          last_diag_.mirror_swaps++;
         }
       }
     }
@@ -609,6 +705,15 @@ std::list<Armor> PureM1Detector::solve_poses(
                    (m1.edge_frac >= m1_min_edge_frac_ && m1.edge_med_px <= m1_max_edge_med_px_ &&
                     m1.phot_contrast >= m1_min_phot_contrast_));
     if (!gate_pass) continue;
+
+    // 物理合理性门控：过滤极端深度异常或严重俯仰/横滚翻支的脏解（防止污染 EKF 和 IMM 半径权重）
+    const double z_m = m1.tvec[2] * 1e-3;
+    const bool range_ok = std::isfinite(z_m) && (z_m >= 0.25 && z_m <= 15.0);
+    const bool att_ok = (!has_cam2gimbal_) || (pitch_roll_err_deg(m1.rvec, exp_pit) <= 45.0);
+    if (!range_ok || !att_ok) {
+      last_diag_.phys_rejected++;
+      continue;
+    }
 
     next_cache.push_back(CachedPosePrior{
       det.cls_id, cv::Point2f(det.box.x + 0.5f * det.box.width, det.box.y + 0.5f * det.box.height),
@@ -628,7 +733,7 @@ std::list<Armor> PureM1Detector::solve_poses(
       static_cast<int>(std::round(det.box.x)), static_cast<int>(std::round(det.box.y)),
       static_cast<int>(std::round(det.box.width)), static_cast<int>(std::round(det.box.height)));
     Armor armor(0, det.conf, ibox, pts4);
-    armor.color = infer_lightbar_color(img, det.box);
+    armor.color = infer_lightbar_color(img, det.box, pts4, atype);
     armor.name = aname;
     armor.type = atype;
     armor.priority = aprio;
@@ -638,8 +743,16 @@ std::list<Armor> PureM1Detector::solve_poses(
     armor.xyz_in_camera = xyz_cam_m;
     armor.R_armor2camera = R_armor2cam;
 
+    last_diag_.gate_passed++;
+    if (det.cls_id >= 0 && det.cls_id < 3) last_diag_.cls_counts[det.cls_id]++;
+    if (armor.color == enemy_color_) {
+      last_diag_.color_enemy++;
+      dist_sum_m += xyz_cam_m.norm();
+      dist_cnt++;
+    }
     out.push_back(std::move(armor));
   }
+  if (dist_cnt > 0) last_diag_.mean_dist_m = dist_sum_m / static_cast<double>(dist_cnt);
 
   // 保留 2 帧内未重叠的短时先验缓存
   for (auto cp : cached_priors_) {

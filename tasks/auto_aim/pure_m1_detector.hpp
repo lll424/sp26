@@ -38,10 +38,25 @@ public:
   /// 提交一帧原始图像到后台线程做可选去畸变 + IFL-Net 2D 检测（最新帧覆盖，不积压延迟）
   void push(cv::Mat img, std::chrono::steady_clock::time_point t);
 
+  enum class PopStatus
+  {
+    Ok,
+    Timeout,
+    Stopped,
+  };
+
   /// 取出最新完成的（去畸变后图像, 2D 检测框列表, 图像时间戳）；stop() 后返回 false
   bool pop_detections(
     cv::Mat & img_out, std::vector<tav_pose::Detection> & dets_out,
     std::chrono::steady_clock::time_point & t_out);
+
+  /// 带超时的取出接口，避免主循环因相机掉线/切模式/SIGINT 永久阻塞
+  PopStatus pop_detections_for(
+    cv::Mat & img_out, std::vector<tav_pose::Detection> & dets_out,
+    std::chrono::steady_clock::time_point & t_out, int timeout_ms);
+
+  /// 清空排队中的旧帧缓存（模式切换重入 AUTO_AIM 时调用）
+  void flush();
 
   /// 在主线程拿到时间戳对齐的 R_gimbal2world 与 Tracker 预测先验后，运行 Pure-M1 6DoF 位姿解算
   std::list<Armor> solve_poses(
@@ -60,6 +75,19 @@ public:
   void stop();
 
   bool use_undistort() const { return use_undistort_; }
+
+  struct FrameDiag
+  {
+    int raw_dets = 0;
+    int gate_passed = 0;
+    int color_enemy = 0;
+    int mirror_swaps = 0;
+    int phys_rejected = 0;
+    int cls_counts[3] = {0, 0, 0};  // 0="1", 1="3", 2="sentry"
+    double mean_dist_m = 0.0;
+    int last_cls_id = -1;
+  };
+  FrameDiag last_diag() const { return last_diag_; }
 
 private:
   struct CachedPosePrior
@@ -88,7 +116,9 @@ private:
     const Eigen::Matrix3d & R_gimbal2world, cv::Vec3d & rvec_out, cv::Vec3d & tvec_mm_out,
     cv::Point2f & proj_center_out) const;
 
-  Color infer_lightbar_color(const cv::Mat & bgr, const cv::Rect2f & box) const;
+  Color infer_lightbar_color(
+    const cv::Mat & bgr, const cv::Rect2f & box, const std::vector<cv::Point2f> & pts4,
+    ArmorType type) const;
   static void map_class_to_armor(
     int cls_id, const std::string & cls_name, bool one_as_big, ArmorName & name_out,
     ArmorType & type_out, ArmorPriority & prio_out);
@@ -122,6 +152,7 @@ private:
   std::unique_ptr<tav_pose::RoiCornerPrior> corner_prior_;
   std::vector<tav_pose::CharTemplate> templates_;
   std::vector<CachedPosePrior> cached_priors_;
+  FrameDiag last_diag_;
 
   // 后台检测线程（单槽最新帧输入 + 单槽最新结果输出，端到端零积压）
   mutable std::mutex in_mtx_;

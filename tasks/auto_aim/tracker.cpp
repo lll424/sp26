@@ -43,7 +43,11 @@ bool Tracker::predict_armor_priors(
   std::chrono::steady_clock::time_point t, ArmorName & out_name,
   std::vector<Eigen::Vector4d> & out_xyza) const
 {
-  if (state_ == "lost") return false;
+  const bool valid_state =
+    (state_ == "tracking") || (state_ == "temp_lost" && temp_lost_count_ <= 15);
+  if (!valid_state || !target_.is_converged() || target_.diverged()) return false;
+  const double dt = tools::delta_time(t, target_.last_time());
+  if (dt < 0.0 || dt > 0.2) return false;
   Target copy = target_;
   copy.predict(t);
   out_name = copy.name;
@@ -62,8 +66,15 @@ std::list<Target> Tracker::track(
     tools::logger()->warn("[Tracker] Large dt: {:.3f}s", dt);
     state_ = "lost";
   }
-  // 过滤掉非我方装甲板
-  armors.remove_if([&](const auto_aim::Armor & a) { return a.color != enemy_color_; });
+
+  // 过滤掉非敌方装甲板（防止全向感知重载误锁队友）
+  if (use_enemy_color) {
+    armors.remove_if([&](const auto_aim::Armor & a) { return a.color != enemy_color_; });
+  }
+  // 过滤掉非敌方装甲板
+  if (use_enemy_color) {
+    armors.remove_if([&](const auto_aim::Armor & a) { return a.color != enemy_color_; });
+  }
 
   // 过滤前哨站顶部装甲板
   // armors.remove_if([this](const auto_aim::Armor & a) {
@@ -103,9 +114,10 @@ std::list<Target> Tracker::track(
 
   // 收敛效果检测：
   if (
+    state_ != "lost" &&
     std::accumulate(
       target_.ekf().recent_nis_failures.begin(), target_.ekf().recent_nis_failures.end(), 0) >=
-    (0.4 * target_.ekf().window_size)) {
+      (0.4 * target_.ekf().window_size)) {
     tools::logger()->debug("[Target] Bad Converge Found!");
     state_ = "lost";
     return {};
@@ -136,6 +148,11 @@ std::tuple<omniperception::DetectionResult, std::list<Target>> Tracker::track(
     state_ = "lost";
   }
 
+  // 过滤掉非敌方装甲板（防止全向感知重载误锁队友）
+  if (use_enemy_color) {
+    armors.remove_if([&](const auto_aim::Armor & a) { return a.color != enemy_color_; });
+  }
+
   // 优先选择靠近图像中心的装甲板
   armors.sort([this](const Armor & a, const Armor & b) {
     auto distance_1 = cv::norm(a.center - img_center_);
@@ -162,6 +179,7 @@ std::tuple<omniperception::DetectionResult, std::list<Target>> Tracker::track(
     state_ == "tracking" && !temp_target.armors.empty() &&
     temp_target.armors.front().priority < target_.priority && target_.convergened()) {
     state_ = "switching";
+    temp_lost_count_ = 0;
     switch_target = omniperception::DetectionResult{
       temp_target.armors, t, temp_target.delta_yaw, temp_target.delta_pitch};
     omni_target_priority_ = temp_target.armors.front().priority;
@@ -190,6 +208,16 @@ std::tuple<omniperception::DetectionResult, std::list<Target>> Tracker::track(
     tools::logger()->debug("[Tracker] Target diverged!");
     state_ = "lost";
     return {switch_target, {}};  // 返回switch_target和空的targets
+  }
+
+  if (
+    state_ != "lost" &&
+    std::accumulate(
+      target_.ekf().recent_nis_failures.begin(), target_.ekf().recent_nis_failures.end(), 0) >=
+      (0.4 * target_.ekf().window_size)) {
+    tools::logger()->debug("[Target] Bad Converge Found!");
+    state_ = "lost";
+    return {switch_target, {}};
   }
 
   if (state_ == "lost") return {switch_target, {}};  // 返回switch_target和空的targets
@@ -227,6 +255,7 @@ void Tracker::state_machine(bool found)
   else if (state_ == "switching") {
     if (found) {
       state_ = "detecting";
+      detect_count_ = 0;
     } else {
       temp_lost_count_++;
       if (temp_lost_count_ > 200) state_ = "lost";
@@ -311,8 +340,8 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
       // 多半径 IMM（5 档并行子模型）：无缝覆盖 [0.13, 0.47]m 任意敌车/靶架半径。
       // 每个子模型半径仅保留 σ=2cm 微调余量（4e-4），彻底避免单板退化塌陷，
       // 见双板或切板时按先验观测似然自动收敛到真实半径，无需手动写死半径初值。
-      const std::vector<double> candidate_radii = {0.18, 0.24, 0.30, 0.36, 0.42};
-      Eigen::VectorXd P0_dig{{1, 9, 1, 9, 1, 9, 0.4, 25, 4e-4, 1e-4, 1e-2}};
+      const std::vector<double> candidate_radii = {0.18, 0.23, 0.28, 0.33, 0.39};
+      Eigen::VectorXd P0_dig{{1, 9, 1, 9, 1, 0.25, 0.4, 25, 4e-4, 1e-4, 1e-2}};
       target_ = Target(armor, t, candidate_radii, 4, P0_dig);
     }
   }

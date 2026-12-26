@@ -84,10 +84,8 @@ auto_aim::Plan Aimer::mpc_aim(
 
   auto detect_now_gap = tools::delta_time(now, timestamp);
   auto future = to_now ? (detect_now_gap + predict_time_) : 0.1 + predict_time_;
-  double yaw, pitch;
+  double yaw = 0.0, pitch = 0.0;
 
-  bool angle_changed =
-    std::abs(last_yaw_ - yaw) > 5 / 57.3 || std::abs(last_pitch_ - pitch) > 5 / 57.3;
   if (get_send_angle(target, future, bullet_speed, to_now, yaw, pitch)) {
     plan.yaw = yaw;
     plan.pitch = -pitch;  //世界坐标系下的pitch向上为负
@@ -119,27 +117,32 @@ auto_aim::Plan Aimer::mpc_aim(
         first_in_aimer_ = false;
       } else {
         auto dt = predict_time_;
-        double last_yaw_mpc, last_pitch_mpc;
-        get_send_angle(
-          target, predict_time_ * -1, bullet_speed, to_now, last_yaw_mpc, last_pitch_mpc);
-        plan.yaw_vel = tools::limit_rad(yaw - last_yaw_mpc) / (2 * dt);
-        // plan.yaw_vel = tools::limit_min_max(plan.yaw_vel, -6.28, 6.28);
-        plan.yaw_acc = (tools::limit_rad(yaw - gs.yaw) - tools::limit_rad(gs.yaw - last_yaw_mpc)) /
-                       std::pow(dt, 2);
-        // plan.yaw_acc = tools::limit_min_max(plan.yaw_acc, -50, 50);
-
-        plan.pitch_vel = tools::limit_rad(-pitch + last_pitch_mpc) / (2 * dt);
-        // plan.pitch_vel = tools::limit_min_max(plan.pitch_vel, -6.28, 6.28);
-        plan.pitch_acc = (-pitch - gs.pitch - (gs.pitch + last_pitch_mpc)) / std::pow(dt, 2);
-        // plan.pitch_acc = tools::limit_min_max(plan.pitch_acc, -100, 100);
+        double last_yaw_mpc = yaw, last_pitch_mpc = pitch;
+        if (get_send_angle(
+              target, predict_time_ * -1, bullet_speed, to_now, last_yaw_mpc, last_pitch_mpc) &&
+            dt > 1e-4) {
+          plan.yaw_vel = tools::limit_rad(yaw - last_yaw_mpc) / (2 * dt);
+          plan.yaw_acc = (tools::limit_rad(yaw - gs.yaw) - tools::limit_rad(gs.yaw - last_yaw_mpc)) /
+                         std::pow(dt, 2);
+          plan.pitch_vel = tools::limit_rad(-pitch + last_pitch_mpc) / (2 * dt);
+          plan.pitch_acc = (-pitch - gs.pitch - (gs.pitch + last_pitch_mpc)) / std::pow(dt, 2);
+        } else {
+          plan.yaw_vel = 0;
+          plan.yaw_acc = 0;
+          plan.pitch_vel = 0;
+          plan.pitch_acc = 0;
+        }
       }
     }
+  } else {
+    plan.control = false;
+    switch_fanblade_ = true;
   }
 
-  if (switch_fanblade_) {
+  if (!plan.control || switch_fanblade_) {
     plan.fire = false;
     last_fire_t_ = now;
-  } else if (!switch_fanblade_ && tools::delta_time(now, last_fire_t_) > fire_gap_time_) {
+  } else if (tools::delta_time(now, last_fire_t_) > fire_gap_time_) {
     plan.fire = true;
     last_fire_t_ = now;
   }

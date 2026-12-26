@@ -15,7 +15,7 @@ ifl_corner_model_path: "assets/roi_corner_v2_64x64.onnx"
 ifl_templates_path: "assets/templates.csv"
 ifl_det_w: 448
 ifl_det_h: 336
-ifl_conf: 0.45
+ifl_conf: 0.48
 ifl_nms: 0.45
 ifl_use_gray: false
 ifl_use_joint_edge: true        # [Gray, C_wb_soft, E_joint] 联合边缘预处理
@@ -24,9 +24,9 @@ ifl_one_as_big: true            # 1号英雄按大装甲板解算
 ifl_color_mode: "auto"          # auto / force_enemy / red / blue
 ifl_fallback_to_enemy_color: true
 m1_gate_enable: true            # 几何三门控防误检
-m1_min_edge_frac: 0.28          # 轮廓命中率下限（远距离如漏检可放宽到 0.20~0.24）
+m1_min_edge_frac: 0.28          # 轮廓命中率下限（收紧门控，过滤斜角脏帧与灯条误检）
 m1_max_edge_med_px: 2.00        # 1D 法向中位残差上限（像素）
-m1_min_phot_contrast: 4.0       # 轮廓内外灰度对比度下限（暗光/远距可放到 2.0）
+m1_min_phot_contrast: 4.0       # 轮廓内外灰度对比度下限
 m1_prior_enable: true           # 开启 Tracker 时序先验回投 + 镜像消歧
 m1_prior_rot_penalty: 0.35
 m1_prior_trans_penalty: 0.015
@@ -45,7 +45,7 @@ use_traditional: true
 
 #####-----迈德威视工业相机参数-----#####
 camera_name: "mindvision"
-exposure_ms: 10.0
+exposure_ms: 4.0
 gamma: 0.5
 vid_pid: "f622:d13a"
 
@@ -70,7 +70,8 @@ max_rectangular_error: 40
 
 #####-----tracker参数-----#####
 min_detect_count: 5
-max_temp_lost_count: 15
+# Pure-M1 帧率达 100~115 FPS，原 15 帧仅 135ms 极易在斜角切板间隙误判丢失；调至 45 帧（~400ms）
+max_temp_lost_count: 45
 outpost_max_temp_lost_count: 75
 single_armor_test: false
 
@@ -79,6 +80,8 @@ com_port: "/dev/serial/by-id/usb-STMicroelectronics_STM32_Virtual_ComPort_207338
 # 桌上纯相机调试可设为 true；真车上场务必改为 false 防止松线静默降级
 allow_no_serial: false
 default_bullet_speed: 25.0
+# false: 优先使用电控实时上报弹速，未收到(0或越界)时自动按 default_bullet_speed(25.0) 算
+force_default_bullet_speed: false
 # 相机取图时间戳相对真实曝光的传输延迟补偿（ms，查姿态时自动查 t - imu_time_offset_ms）
 # 精调口诀（对静止靶快速甩枪）：若 target_yaw 往云台运动同向偏 -> 加大；往反向偏 -> 减小（支持负值）。
 imu_time_offset_ms: 6.5
@@ -95,8 +98,8 @@ fire_delay_time: 0.02
 # 开火轨迹重合容差（rad，0.012 rad ≈ 0.69°；避免 TinyMPC 稳态微小波动导致拨弹盘频繁启停）
 fire_thresh: 0.012
 decision_speed: 7      # rad/s
-high_speed_delay_time: 0.075  # s，按实测旋转跟枪滞后校准
-low_speed_delay_time: 0.065   # s
+high_speed_delay_time: 0.170  # s，按实测云台稳态跟枪滞后(~98ms)+拨弹出膛(~55ms)校准
+low_speed_delay_time: 0.160   # s
 
 # Phase 4 用 gimbal_response_test 实测云台最大角加速度后填入（留 15%~20% 余量）
 max_yaw_acc: 35

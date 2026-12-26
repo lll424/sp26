@@ -27,24 +27,36 @@ MindVision::MindVision(double exposure_ms, double gamma, const std::string & vid
 
   // 守护线程
   daemon_thread_ = std::thread{[this] {
-    while (!quit_) {
+    while (!quit_.load(std::memory_order_acquire)) {
       std::this_thread::sleep_for(100ms);
+      if (quit_.load(std::memory_order_acquire)) break;
 
-      if (ok_) continue;
+      if (ok_.load(std::memory_order_acquire)) continue;
 
       if (capture_thread_.joinable()) capture_thread_.join();
 
       close();
+      if (quit_.load(std::memory_order_acquire)) break;
       reset_usb();
+      // 给 Linux USB 重枚举预留 ~500ms（可被 quit_ 及时打断），避免刚 reset 就 try_open 失败陷入反复重置死循环
+      for (int i = 0; i < 10 && !quit_.load(std::memory_order_acquire); ++i) {
+        std::this_thread::sleep_for(50ms);
+      }
+      if (quit_.load(std::memory_order_acquire)) break;
       try_open();
     }
   }};
 }
 
-MindVision::~MindVision()
+void MindVision::stop()
 {
   quit_.store(true, std::memory_order_release);
   queue_.close();
+}
+
+MindVision::~MindVision()
+{
+  stop();
   if (daemon_thread_.joinable()) daemon_thread_.join();
   if (capture_thread_.joinable()) capture_thread_.join();
   close();
@@ -93,16 +105,24 @@ void MindVision::open()
   capture_thread_ = std::thread{[this] {
     tSdkFrameHead head;
     BYTE * raw;
+    int timeout_streak = 0;
 
     while (!quit_.load(std::memory_order_acquire)) {
       auto status = CameraGetImageBuffer(handle_, &head, &raw, 100);
       auto timestamp = std::chrono::steady_clock::now();
 
+      if (status == CAMERA_STATUS_TIME_OUT) {
+        if (++timeout_streak < 5) continue;
+        tools::logger()->warn("Camera timed out repeatedly, resetting!");
+        ok_.store(false, std::memory_order_release);
+        break;
+      }
       if (status != CAMERA_STATUS_SUCCESS) {
         tools::logger()->warn("Camera dropped!");
         ok_.store(false, std::memory_order_release);
         break;
       }
+      timeout_streak = 0;
 
       auto img = cv::Mat(height_, width_, CV_8UC3);
       CameraImageProcess(handle_, raw, img.data, &head);

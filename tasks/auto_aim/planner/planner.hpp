@@ -41,27 +41,44 @@ public:
     return debug_xyza;
   }
   Planner(const std::string & config_path);
+  ~Planner();
+
+  Planner(const Planner &) = delete;
+  Planner & operator=(const Planner &) = delete;
 
   Plan plan(Target target, double bullet_speed);
   Plan plan(std::optional<Target> target, double bullet_speed);
 
 private:
-  double yaw_offset_;
-  double pitch_offset_;
+  Plan plan_impl(const Target & target, double bullet_speed, double dt_future);
+
+  double yaw_offset_ = 0.0;
+  double pitch_offset_ = 0.0;
   double muzzle_height_ = 0.0;
-  double fire_thresh_;
+  double default_bullet_speed_ = 25.0;
+  bool force_default_bullet_speed_ = false;
+  double fire_thresh_ = 0.012;
   int shoot_offset_ = 2;
-  double low_speed_delay_time_, high_speed_delay_time_, decision_speed_;
+  double low_speed_delay_time_ = 0.065;
+  double high_speed_delay_time_ = 0.075;
+  double decision_speed_ = 7.0;
+  double max_yaw_acc_ = 35.0;
+  double max_pitch_acc_ = 50.0;
+  bool has_prev_yaw0_ = false;
+  double prev_yaw0_ = 0.0;
   mutable std::mutex debug_mtx_;
 
-  TinySolver * yaw_solver_;
-  TinySolver * pitch_solver_;
+  TinySolver * yaw_solver_ = nullptr;
+  TinySolver * pitch_solver_ = nullptr;
 
   void setup_yaw_solver(const std::string & config_path);
   void setup_pitch_solver(const std::string & config_path);
+  static void reset_solver(TinySolver * solver);
+  static void free_solver(TinySolver *& solver);
 
   Eigen::Matrix<double, 2, 1> aim_state(
-    const Eigen::VectorXd & x, int armor_num, double bullet_speed, Eigen::Vector4d * out_xyza = nullptr) const;
+    const Eigen::VectorXd & x, int armor_num, double bullet_speed,
+    Eigen::Vector4d * out_xyza = nullptr, int * out_id = nullptr) const;
   Trajectory get_trajectory(
     const Eigen::VectorXd & x0, int armor_num, double yaw0, double bullet_speed);
 };

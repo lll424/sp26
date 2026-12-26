@@ -80,8 +80,9 @@ Eigen::Matrix4d compute_base_R(const Armor & armor)
   const double s_da = std::sin(std::min(delta_angle, CV_PI / 2.0));
 
   const double sigma_dist = 0.025 + 0.075 * s_da + 0.007 * dist * dist;
-  const double front_bump = 0.025 * std::exp(-(delta_angle * delta_angle) / 0.08);
-  const double sigma_angle = 0.045 + 0.015 * dist + 0.06 * s_da * s_da + front_bump;
+  // 增大正对小角度（|da|<25°）平面 PnP 盲区的朝向观测噪声，防止正对迟滞拖拽 w 产生每板周期性正弦震荡
+  const double front_bump = 0.14 * std::exp(-(delta_angle * delta_angle) / 0.14);
+  const double sigma_angle = 0.065 + 0.018 * dist + 0.08 * s_da * s_da + front_bump;
 
   Eigen::Matrix4d R = Eigen::Matrix4d::Zero();
   R(0, 0) = 1e-4;
@@ -362,6 +363,10 @@ Target::Target(double x, double vyaw, double radius, double h)
 void Target::predict(std::chrono::steady_clock::time_point t)
 {
   auto dt = tools::delta_time(t, t_);
+  if (dt <= 0.0) {
+    ekf_.data["dt"] = dt;
+    return;
+  }
   predict(dt);
   t_ = t;
 }
@@ -399,10 +404,10 @@ void Target::predict(double dt)
     base_q_w = 0.02;
   } else {
     // 已有自适应 g_pos / g_rot 在真实机动/变速时放大过程噪声；
-    // 稳态基准压低平动与角速度噪声，防止 4m 远距单板噪声把 w 拉成 1~4 rad/s 锯齿导致红框乱飞。
-    base_q_xy = 1.5;
-    base_q_z = 0.8;
-    base_q_w = 0.35;
+    // 稳态保持平动响应的同时压低角速度与竖直过程噪声，消除匀速旋转时 w 震荡及板间微高差诱发的虚假 vz 下坠。
+    base_q_xy = 1.2;
+    base_q_z = 0.04;
+    base_q_w = 0.08;
   }
 
   auto f = [&](const Eigen::VectorXd & x) -> Eigen::VectorXd {
@@ -504,7 +509,8 @@ std::array<int, 2> Target::match_two_armor_ids(
 
 bool Target::update_single_model_batch(
   RadiusModel & model, const std::vector<Armor> & armors,
-  const std::array<double, 2> & shared_yaw_scales, int max_m_vis, double & log_likelihood)
+  const std::array<double, 2> & shared_yaw_scales, int max_m_vis, bool lock_this_model,
+  double & log_likelihood)
 {
   constexpr double kRadiusHalfSpan = 0.05;  // 每个子模型守住各自半径档位 ±5cm，防止塌陷重叠
   const Eigen::VectorXd x_prior = model.ekf.x;
@@ -647,7 +653,7 @@ bool Target::update_single_model_batch(
   //   - 单板大斜角 (>56°) / 朝向翻支 / 强机动高新息：gamma_g 冻结或压低，防止机动污染半径。
   const double chi2_95 = (m_vis == 2) ? kChi2_8_95 : kChi2_4_95;
   double gamma_g = 0.0;
-  if (!r_locked_) {
+  if (!lock_this_model) {
     if (m_vis >= 2) {
       gamma_g = (max_da < kMaxGeomDaRad && nis_eval < chi2_95) ? 1.0 : 0.0;
     } else if (model.jumped) {
@@ -688,7 +694,7 @@ bool Target::update_single_model_batch(
   //   - r 限制在各自半径档位 ±5cm 内，保证 5 档网格完整覆盖 [0.13, 0.47]m；
   //   - 长短轴差 |l| 限制在 ±2.5cm，防止远距(4m+)单目深度噪声把圆形靶拉成长短轴不对称矩形造成切板双跳。
   constexpr double kMaxAxisDiff = 0.025;
-  if (r_locked_) {
+  if (lock_this_model) {
     model.ekf.x[8] = locked_r_;
     model.ekf.x[9] = locked_l_;
     model.ekf.x[10] = locked_h_;
@@ -699,6 +705,7 @@ bool Target::update_single_model_batch(
     model.ekf.x[9] = std::clamp(model.ekf.x[9], -kMaxAxisDiff, kMaxAxisDiff);
     const double r2 = std::clamp(model.ekf.x[8] + model.ekf.x[9], 0.12, 0.52);
     model.ekf.x[9] = r2 - model.ekf.x[8];
+    model.ekf.x[10] = std::clamp(model.ekf.x[10], -0.05, 0.05);
   }
 
   if (!is_state_valid(model.ekf.x)) {
@@ -733,11 +740,18 @@ void Target::fuse_models()
     r_locked_ && best_model_idx_ < models_.size() && models_[best_model_idx_].alive &&
     is_state_valid(models_[best_model_idx_].ekf.x)) {
     best_idx = best_model_idx_;
-  } else if (
-    best_model_idx_ < models_.size() && models_[best_model_idx_].alive &&
-    is_state_valid(models_[best_model_idx_].ekf.x) &&
-    best_w <= models_[best_model_idx_].weight + 0.05) {
-    best_idx = best_model_idx_;
+  } else {
+    if (r_locked_) {
+      r_locked_ = false;
+      r_stable_count_ = 0;
+      r_unlock_streak_ = 0;
+    }
+    if (
+      best_model_idx_ < models_.size() && models_[best_model_idx_].alive &&
+      is_state_valid(models_[best_model_idx_].ekf.x) &&
+      best_w <= models_[best_model_idx_].weight + 0.05) {
+      best_idx = best_model_idx_;
+    }
   }
 
   best_model_idx_ = best_idx;
@@ -916,15 +930,28 @@ bool Target::update_batch(const std::vector<Armor> & armors)
 
     // 3. 并行用当前帧联合观测更新所有存活半径子模型
     std::vector<double> log_ll(models_.size(), -1e9);
+    std::vector<bool> model_accepted(models_.size(), false);
     bool any_accepted = false;
+    double min_accepted_ll = 1e30;
     for (size_t idx : alive_indices) {
-      if (update_single_model_batch(models_[idx], batch, shared_yaw_scales, max_m_vis, log_ll[idx])) {
+      const bool lock_this_model = r_locked_ && (idx == best_model_idx_);
+      if (update_single_model_batch(
+            models_[idx], batch, shared_yaw_scales, max_m_vis, lock_this_model, log_ll[idx])) {
         any_accepted = true;
+        model_accepted[idx] = true;
+        min_accepted_ll = std::min(min_accepted_ll, log_ll[idx]);
       }
     }
 
     // 全部子模型均拒收（纯误检或离群脏帧），不更新权重
     if (!any_accepted) return false;
+
+    // 门控拒收模型的似然严格低于所有接收模型，防止无 log_det 常数反超真实接收模型
+    for (size_t idx : alive_indices) {
+      if (!model_accepted[idx]) {
+        log_ll[idx] = min_accepted_ll - 15.0;
+      }
+    }
 
     // 4. 对数域 Log-Sum-Exp 更新后验权重 + 最小存活概率保底
     constexpr double kMinWeight = 0.002;
@@ -1011,6 +1038,8 @@ bool Target::update_batch(const std::vector<Armor> & armors)
         r2_anchor_ = cur_r2;
         r_stable_count_ = 0;
       }
+    } else {
+      r_stable_count_ = 0;
     }
     return true;
   }

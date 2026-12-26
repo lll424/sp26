@@ -91,7 +91,7 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
 
   // 卡方检验阈值：取 95% 置信水平，自由度由维度自动确定
   const double nis_threshold = chi2_95(static_cast<int>(z.rows()));
-  const bool nis_failed = !std::isfinite(nis) || nis > nis_threshold;
+  const bool nis_failed = !s_pos_def || !std::isfinite(nis) || nis < 0.0 || nis > nis_threshold;
   if (nis_failed) nis_count_++;
   data["nis_fail"] = nis_failed ? 1.0 : 0.0;
   total_count_++;
@@ -112,8 +112,8 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   data["nis"] = nis;
   data["recent_nis_failures"] = recent_rate;
 
-  // 单帧 NIS 异常值门控：极度离群的观测不更新状态与协方差，防止把速度拽飞
-  if (nis_gate > 0.0 && (!std::isfinite(nis) || nis > nis_gate)) {
+  // 单帧 NIS 异常值门控：极度离群或非正定创新协方差不更新状态与协方差，防止把速度拽飞
+  if (!s_pos_def || !std::isfinite(nis) || nis < 0.0 || (nis_gate > 0.0 && nis > nis_gate)) {
     last_update_rejected = true;
     data["nees"] = 0.0;
     data["nees_fail"] = 0.0;
@@ -126,7 +126,17 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   } else {
     Eigen::MatrixXd S_upd = 0.5 * (S_pred + R + (S_pred + R).transpose());
     Eigen::LDLT<Eigen::MatrixXd> S_upd_ldlt(S_upd);
-    if (S_upd_ldlt.info() != Eigen::Success) {
+    bool s_upd_ok = (S_upd_ldlt.info() == Eigen::Success);
+    if (s_upd_ok) {
+      const auto d_upd = S_upd_ldlt.vectorD();
+      for (Eigen::Index i = 0; i < d_upd.size(); ++i) {
+        if (!(d_upd[i] > 1e-18 && std::isfinite(d_upd[i]))) {
+          s_upd_ok = false;
+          break;
+        }
+      }
+    }
+    if (!s_upd_ok) {
       last_update_rejected = true;
       return x;
     }

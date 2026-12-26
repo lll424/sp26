@@ -35,9 +35,16 @@ HikRobot::HikRobot(double exposure_ms, double gain, const std::string & vid_pid)
   }};
 }
 
-HikRobot::~HikRobot()
+void HikRobot::stop()
 {
   daemon_quit_ = true;
+  capture_quit_ = true;
+  queue_.close();
+}
+
+HikRobot::~HikRobot()
+{
+  stop();
   if (daemon_thread_.joinable()) daemon_thread_.join();
   tools::logger()->info("HikRobot destructed.");
 }

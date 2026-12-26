@@ -56,7 +56,18 @@ Gimbal::Gimbal(const std::string & config_path)
 
   {
     std::unique_lock<std::mutex> lk(rx_mutex_);
-    rx_cv_.wait(lk, [this] { return !rx_history_.empty() || quit_.load(); });
+    int wait_sec = 0;
+    while (rx_history_.empty() && !quit_.load()) {
+      if (rx_cv_.wait_for(lk, std::chrono::seconds(1), [this] {
+            return !rx_history_.empty() || quit_.load();
+          })) {
+        break;
+      }
+      if (++wait_sec % 3 == 0) {
+        tools::logger()->warn(
+          "[Gimbal] Still waiting for first valid IMU packet on {} ({}s)...", com_port, wait_sec);
+      }
+    }
   }
   tools::logger()->info(
     "[Gimbal] First q received. (imu_time_offset_ms={:.1f} ms)", imu_time_offset_ms_);
@@ -67,6 +78,7 @@ Gimbal::~Gimbal()
   quit_ = true;
   rx_cv_.notify_all();
   if (thread_.joinable()) thread_.join();
+  std::lock_guard<std::mutex> tx_lk(serial_tx_mutex_);
   if (!mock_mode_ && serial_.isOpen()) serial_.close();
 }
 
@@ -135,18 +147,29 @@ Eigen::Quaterniond Gimbal::q(std::chrono::steady_clock::time_point t)
   return a.q.slerp(k, b.q).normalized();
 }
 
-void Gimbal::send(io::VisionToGimbal VisionToGimbal)
+void Gimbal::send(io::VisionToGimbal vision_to_gimbal)
 {
   if (mock_mode_) return;
-  tx_data_.head = 's';
-  tx_data_.mode = VisionToGimbal.mode;
-  tx_data_.yaw = VisionToGimbal.yaw;
-  tx_data_.yaw_vel = VisionToGimbal.yaw_vel;
-  tx_data_.pitch = VisionToGimbal.pitch;
-  tx_data_.pitch_vel = VisionToGimbal.pitch_vel;
+  io::VisionToGimbal pkt;
+  pkt.head = 's';
+  const bool finite_ok = std::isfinite(vision_to_gimbal.yaw) &&
+                         std::isfinite(vision_to_gimbal.yaw_vel) &&
+                         std::isfinite(vision_to_gimbal.pitch) &&
+                         std::isfinite(vision_to_gimbal.pitch_vel);
+  if (finite_ok) {
+    pkt.mode = vision_to_gimbal.mode;
+    pkt.yaw = vision_to_gimbal.yaw;
+    pkt.yaw_vel = vision_to_gimbal.yaw_vel;
+    pkt.pitch = vision_to_gimbal.pitch;
+    pkt.pitch_vel = vision_to_gimbal.pitch_vel;
+  } else {
+    pkt.mode = 0;
+  }
 
+  std::lock_guard<std::mutex> lk(serial_tx_mutex_);
+  if (!serial_.isOpen()) return;
   try {
-    serial_.write(reinterpret_cast<uint8_t *>(&tx_data_), sizeof(tx_data_));
+    serial_.write(reinterpret_cast<const uint8_t *>(&pkt), sizeof(pkt));
   } catch (const std::exception & e) {
     tools::logger()->warn("[Gimbal] Failed to write serial: {}", e.what());
   }
@@ -157,15 +180,24 @@ void Gimbal::send(
   float pitch_vel, float /*pitch_acc*/)
 {
   if (mock_mode_) return;
-  tx_data_.head = 's';
-  tx_data_.mode = control ? (fire ? 2 : 1) : 0;
-  tx_data_.yaw = yaw;
-  tx_data_.yaw_vel = yaw_vel;
-  tx_data_.pitch = pitch;
-  tx_data_.pitch_vel = pitch_vel;
+  VisionToGimbal pkt;
+  pkt.head = 's';
+  const bool finite_ok =
+    std::isfinite(yaw) && std::isfinite(yaw_vel) && std::isfinite(pitch) && std::isfinite(pitch_vel);
+  if (control && finite_ok) {
+    pkt.mode = fire ? 2 : 1;
+    pkt.yaw = yaw;
+    pkt.yaw_vel = yaw_vel;
+    pkt.pitch = pitch;
+    pkt.pitch_vel = pitch_vel;
+  } else {
+    pkt.mode = 0;
+  }
 
+  std::lock_guard<std::mutex> lk(serial_tx_mutex_);
+  if (!serial_.isOpen()) return;
   try {
-    serial_.write(reinterpret_cast<uint8_t *>(&tx_data_), sizeof(tx_data_));
+    serial_.write(reinterpret_cast<const uint8_t *>(&pkt), sizeof(pkt));
   } catch (const std::exception & e) {
     tools::logger()->warn("[Gimbal] Failed to write serial: {}", e.what());
   }
@@ -214,6 +246,7 @@ void Gimbal::read_thread()
       nread = serial_.read(tmp, want);
     } catch (const std::exception & e) {
       error_count++;
+      if (!serial_.isOpen()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
       continue;
     }
 
@@ -265,7 +298,10 @@ void Gimbal::read_thread()
       batch.push_back(pkt);
     }
 
-    if (batch.empty()) continue;
+    if (batch.empty()) {
+      error_count++;
+      continue;
+    }
     error_count = 0;
 
     // 突发合包时按 500Hz(2ms) 向前均匀回推时间轴，保持时间戳严格单调、SLERP 平滑无台阶
@@ -283,20 +319,12 @@ void Gimbal::read_thread()
       Eigen::Quaterniond q(pkt.q[0], pkt.q[1], pkt.q[2], pkt.q[3]);
       q.normalize();
 
-      {
-        std::lock_guard<std::mutex> lk(rx_mutex_);
-        const bool was_empty = rx_history_.empty();
-        rx_history_.push_back({q, t_pkt});
-        while (rx_history_.size() > 1024) rx_history_.pop_front();
-        if (was_empty) rx_cv_.notify_all();
-      }
-
       const Eigen::Vector3d ypr = tools::eulers(q, 2, 1, 0);
       double yaw_vel = 0.0;
       double pitch_vel = 0.0;
       if (has_last_ypr) {
         const double dt = tools::delta_time(t_pkt, last_t);
-        if (dt > 1e-4 && dt < 0.2) {
+        if (dt >= 5e-4 && dt < 0.2) {
           yaw_vel = tools::limit_rad(ypr[0] - last_yaw) / dt;
           pitch_vel = (ypr[1] - last_pitch) / dt;
         }
@@ -306,30 +334,41 @@ void Gimbal::read_thread()
       last_t = t_pkt;
       has_last_ypr = true;
 
-      std::lock_guard<std::mutex> lock(mutex_);
-      state_.yaw = static_cast<float>(ypr[0]);
-      state_.yaw_vel = static_cast<float>(yaw_vel);
-      state_.pitch = static_cast<float>(ypr[1]);
-      state_.pitch_vel = static_cast<float>(pitch_vel);
-      state_.bullet_speed = pkt.bullet_speed;
-      state_.bullet_count = 0;
+      // 先更新 state_ / mode_ 再唤醒构造函数 rx_cv_，消除启动竞态
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        state_.yaw = static_cast<float>(ypr[0]);
+        state_.yaw_vel = static_cast<float>(yaw_vel);
+        state_.pitch = static_cast<float>(ypr[1]);
+        state_.pitch_vel = static_cast<float>(pitch_vel);
+        state_.bullet_speed = pkt.bullet_speed;
+        state_.bullet_count = 0;
 
-      switch (pkt.mode) {
-        case 0:
-          mode_ = GimbalMode::IDLE;
-          break;
-        case 1:
-          mode_ = GimbalMode::AUTO_AIM;
-          break;
-        case 2:
-          mode_ = GimbalMode::SMALL_BUFF;
-          break;
-        case 3:
-          mode_ = GimbalMode::BIG_BUFF;
-          break;
-        default:
-          mode_ = GimbalMode::IDLE;
-          break;
+        switch (pkt.mode) {
+          case 0:
+            mode_ = GimbalMode::IDLE;
+            break;
+          case 1:
+            mode_ = GimbalMode::AUTO_AIM;
+            break;
+          case 2:
+            mode_ = GimbalMode::SMALL_BUFF;
+            break;
+          case 3:
+            mode_ = GimbalMode::BIG_BUFF;
+            break;
+          default:
+            mode_ = GimbalMode::IDLE;
+            break;
+        }
+      }
+
+      {
+        std::lock_guard<std::mutex> lk(rx_mutex_);
+        const bool was_empty = rx_history_.empty();
+        rx_history_.push_back({q, t_pkt});
+        while (rx_history_.size() > 1024) rx_history_.pop_front();
+        if (was_empty) rx_cv_.notify_all();
       }
     }
   }
@@ -339,17 +378,31 @@ void Gimbal::read_thread()
 
 void Gimbal::reconnect()
 {
+  // 断线立即回退 IDLE，防止上位机在无新姿态期间维持 AUTO_AIM 盲发控制指令
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    mode_ = GimbalMode::IDLE;
+  }
+
   int max_retry_count = 10;
   for (int i = 0; i < max_retry_count && !quit_; ++i) {
     tools::logger()->warn("[Gimbal] Reconnecting serial, attempt {}/{}...", i + 1, max_retry_count);
-    try {
-      serial_.close();
-      std::this_thread::sleep_for(std::chrono::seconds(1));
-    } catch (...) {
+    {
+      std::lock_guard<std::mutex> tx_lk(serial_tx_mutex_);
+      try {
+        if (serial_.isOpen()) serial_.close();
+      } catch (...) {
+      }
     }
 
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    if (quit_) break;
+
     try {
-      serial_.open();  // 尝试重新打开
+      {
+        std::lock_guard<std::mutex> tx_lk(serial_tx_mutex_);
+        serial_.open();  // 尝试重新打开
+      }
       {
         std::lock_guard<std::mutex> lk(rx_mutex_);
         rx_history_.clear();
@@ -358,7 +411,6 @@ void Gimbal::reconnect()
       break;
     } catch (const std::exception & e) {
       tools::logger()->warn("[Gimbal] Reconnect failed: {}", e.what());
-      std::this_thread::sleep_for(std::chrono::seconds(1));
     }
   }
 }

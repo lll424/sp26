@@ -412,7 +412,7 @@ if has_config("ros2") then
 
     target("io")
         add_files("io/ros2/publish2nav.cpp", "io/ros2/ros2.cpp", "io/ros2/subscribe2nav.cpp")
-        on_load(function (target)
+        after_load(function (target)
             configure_ros2(target)
         end)
     target_end()

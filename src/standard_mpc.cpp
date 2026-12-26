@@ -1,7 +1,9 @@
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <memory>
+#include <mutex>
 #include <opencv2/opencv.hpp>
 #include <thread>
 #include <yaml-cpp/yaml.h>
@@ -65,11 +67,13 @@ int main(int argc, char * argv[])
   }
 
   auto_aim::Solver solver(config_path);
+  if (use_pure_m1) solver.set_undistorted_input(m1_detector->use_undistort());
   auto_aim::Tracker tracker(config_path, solver);
   auto_aim::Planner planner(config_path);
 
   tools::ThreadSafeQueue<std::optional<auto_aim::Target>, true> target_queue(1);
   target_queue.push(std::nullopt);
+  std::mutex send_mtx;
 
   auto_buff::Buff_Detector buff_detector(config_path);
   auto_buff::Solver buff_solver(config_path);
@@ -90,12 +94,14 @@ int main(int argc, char * argv[])
     cv::Mat cap_img;
     std::chrono::steady_clock::time_point cap_t;
     while (!quit && !exiter.exit()) {
-      if (mode.load() == io::GimbalMode::AUTO_AIM) {
+      if (gimbal.mode() == io::GimbalMode::AUTO_AIM) {
         const bool ready =
           use_pure_m1 ? m1_detector->wait_for_slot() : yolo_detector->wait_for_slot();
         if (!ready) break;
+        if (gimbal.mode() != io::GimbalMode::AUTO_AIM) continue;
         camera.read(cap_img, cap_t);
         if (quit || exiter.exit() || cap_img.empty()) break;
+        if (gimbal.mode() != io::GimbalMode::AUTO_AIM) continue;
         if (use_pure_m1) {
           m1_detector->push(std::move(cap_img), cap_t);
         } else {
@@ -105,6 +111,8 @@ int main(int argc, char * argv[])
         std::this_thread::sleep_for(5ms);
       }
     }
+    if (m1_detector) m1_detector->stop();
+    if (yolo_detector) yolo_detector->stop();
   });
 
   auto plan_thread = std::thread([&]() {
@@ -115,8 +123,12 @@ int main(int argc, char * argv[])
     int plan_fire_off_ticks = 0;
 
     while (!quit) {
-      if (!target_queue.empty() && mode == io::GimbalMode::AUTO_AIM) {
+      if (!target_queue.empty() && gimbal.mode() == io::GimbalMode::AUTO_AIM) {
         auto target = target_queue.front();
+        if (target.has_value() &&
+            tools::delta_time(std::chrono::steady_clock::now(), target->last_time()) > 0.25) {
+          target = std::nullopt;
+        }
         auto gs = gimbal.state();
         auto plan = planner.plan(target, gs.bullet_speed);
 
@@ -129,26 +141,34 @@ int main(int argc, char * argv[])
           const double yaw_tol_on = std::clamp(std::atan2(1.00 * half_w, dist), 0.019, 0.050);
           const double pitch_tol_on = std::clamp(std::atan2(1.05 * 0.028, dist), 0.013, 0.034);
           constexpr double kGimbalFollowLag = 0.045;
-          const double expected_yaw = tools::limit_rad(plan.yaw - plan.yaw_vel * kGimbalFollowLag);
-          const double expected_pitch = plan.pitch - plan.pitch_vel * kGimbalFollowLag;
+          const double lag_comp_y = std::clamp(plan.yaw_vel * kGimbalFollowLag, -0.025, 0.025);
+          const double lag_comp_p = std::clamp(plan.pitch_vel * kGimbalFollowLag, -0.020, 0.020);
+          const double expected_yaw = tools::limit_rad(plan.yaw - lag_comp_y);
+          const double expected_pitch = plan.pitch - lag_comp_p;
           const double err_y = std::abs(tools::limit_rad(gs.yaw - expected_yaw));
           const double err_p = std::abs(gs.pitch - expected_pitch);
+          const double traj_err_y = std::abs(tools::limit_rad(plan.yaw - plan.target_yaw));
 
-          plan_fire_off_ticks = plan.fire ? 0 : (plan_fire_off_ticks + 1);
+          plan_fire_off_ticks = plan.fire ? 0 : std::min(plan_fire_off_ticks + 1, 99);
           if (!was_firing) {
             safe_fire = plan.fire && (err_y < yaw_tol_on) && (err_p < pitch_tol_on);
           } else {
-            safe_fire =
-              (plan_fire_off_ticks <= 2) && (err_y < 1.30 * yaw_tol_on) && (err_p < 1.30 * pitch_tol_on);
+            safe_fire = (plan_fire_off_ticks <= 2) && (traj_err_y < 1.30 * yaw_tol_on) &&
+                        (err_y < 1.30 * yaw_tol_on) && (err_p < 1.30 * pitch_tol_on);
           }
         } else {
           plan_fire_off_ticks = 99;
         }
         was_firing = safe_fire;
 
-        gimbal.send(
-          plan.control, safe_fire, plan.yaw, plan.yaw_vel, plan.yaw_acc, plan.pitch, plan.pitch_vel,
-          plan.pitch_acc);
+        {
+          std::lock_guard<std::mutex> lk(send_mtx);
+          if (gimbal.mode() == io::GimbalMode::AUTO_AIM) {
+            gimbal.send(
+              plan.control, safe_fire, plan.yaw, plan.yaw_vel, plan.yaw_acc, plan.pitch,
+              plan.pitch_vel, plan.pitch_acc);
+          }
+        }
 
         next_tick += kPeriod;
         auto now = std::chrono::steady_clock::now();
@@ -157,7 +177,7 @@ int main(int argc, char * argv[])
       } else {
         was_firing = false;
         plan_fire_off_ticks = 99;
-        std::this_thread::sleep_for(20ms);
+        std::this_thread::sleep_for(10ms);
         next_tick = std::chrono::steady_clock::now();
       }
     }
@@ -172,6 +192,11 @@ int main(int argc, char * argv[])
 
     if (last_mode != mode) {
       tools::logger()->info("Switch to {}", gimbal.str(mode));
+      target_queue.push(std::nullopt);
+      if (mode.load() == io::GimbalMode::AUTO_AIM) {
+        if (m1_detector) m1_detector->flush();
+        if (yolo_detector) yolo_detector->flush();
+      }
       last_mode = mode.load();
     }
 
@@ -184,9 +209,12 @@ int main(int argc, char * argv[])
 
       if (use_pure_m1) {
         std::vector<tav_pose::Detection> dets;
-        if (!m1_detector->pop_detections(det_img, dets, det_t) || det_img.empty()) break;
+        const auto st = m1_detector->pop_detections_for(det_img, dets, det_t, 50);
+        if (st == auto_aim::PureM1Detector::PopStatus::Stopped) break;
+        if (st == auto_aim::PureM1Detector::PopStatus::Timeout || det_img.empty()) continue;
+        if (tools::delta_time(std::chrono::steady_clock::now(), det_t) > 0.25) continue;
         q_aim = gimbal.q(det_t);
-        recorder.record(det_img, q_aim, det_t);
+        recorder.record(det_img.clone(), q_aim, det_t);
         solver.set_R_gimbal2world(q_aim);
 
         auto_aim::ArmorName prior_name = auto_aim::ArmorName::not_armor;
@@ -197,13 +225,12 @@ int main(int argc, char * argv[])
           has_prior ? std::optional<auto_aim::ArmorName>(prior_name) : std::nullopt,
           has_prior ? &prior_xyza : nullptr);
       } else {
-        auto [pop_img, pop_armors, pop_t] = yolo_detector->debug_pop();
-        if (pop_img.empty()) break;
-        det_img = std::move(pop_img);
-        armors = std::move(pop_armors);
-        det_t = pop_t;
+        const int st = yolo_detector->debug_pop_for(50, det_img, armors, det_t);
+        if (st < 0) break;
+        if (st == 0 || det_img.empty()) continue;
+        if (tools::delta_time(std::chrono::steady_clock::now(), det_t) > 0.25) continue;
         q_aim = gimbal.q(det_t);
-        recorder.record(det_img, q_aim, det_t);
+        recorder.record(det_img.clone(), q_aim, det_t);
         solver.set_R_gimbal2world(q_aim);
       }
 
@@ -230,16 +257,17 @@ int main(int argc, char * argv[])
     /// 打符
     else if (mode.load() == io::GimbalMode::SMALL_BUFF || mode.load() == io::GimbalMode::BIG_BUFF) {
       camera.read(img, t);
+      if (img.empty()) continue;
       auto q_buff = gimbal.q(t);
       auto gs = gimbal.state();
-      recorder.record(img, q_buff, t);
+      recorder.record(img.clone(), q_buff, t);
       buff_solver.set_R_gimbal2world(q_buff);
 
       auto power_runes = buff_detector.detect(img);
 
       buff_solver.solve(power_runes);
 
-      auto_aim::Plan buff_plan;
+      auto_aim::Plan buff_plan{false};
       if (mode.load() == io::GimbalMode::SMALL_BUFF) {
         buff_small_target.get_target(power_runes, t);
         auto target_copy = buff_small_target;
@@ -249,17 +277,24 @@ int main(int argc, char * argv[])
         auto target_copy = buff_big_target;
         buff_plan = buff_aimer.mpc_aim(target_copy, t, gs, true);
       }
-      gimbal.send(
-        buff_plan.control, buff_plan.fire, buff_plan.yaw, buff_plan.yaw_vel, buff_plan.yaw_acc,
-        buff_plan.pitch, buff_plan.pitch_vel, buff_plan.pitch_acc);
+      {
+        std::lock_guard<std::mutex> lk(send_mtx);
+        gimbal.send(
+          buff_plan.control, buff_plan.fire, buff_plan.yaw, buff_plan.yaw_vel, buff_plan.yaw_acc,
+          buff_plan.pitch, buff_plan.pitch_vel, buff_plan.pitch_acc);
+      }
 
     } else {
-      gimbal.send(false, false, 0, 0, 0, 0, 0, 0);
+      {
+        std::lock_guard<std::mutex> lk(send_mtx);
+        gimbal.send(false, false, 0, 0, 0, 0, 0, 0);
+      }
       std::this_thread::sleep_for(5ms);
     }
   }
 
   quit = true;
+  camera.stop();
   if (m1_detector) m1_detector->stop();
   if (yolo_detector) yolo_detector->stop();
   if (detect_thread.joinable()) detect_thread.join();

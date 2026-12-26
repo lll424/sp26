@@ -51,12 +51,12 @@ enum class GimbalMode
 
 struct GimbalState
 {
-  float yaw;
-  float yaw_vel;
-  float pitch;
-  float pitch_vel;
-  float bullet_speed;
-  uint16_t bullet_count;
+  float yaw = 0.0f;
+  float yaw_vel = 0.0f;
+  float pitch = 0.0f;
+  float pitch_vel = 0.0f;
+  float bullet_speed = 25.0f;
+  uint16_t bullet_count = 0;
 };
 
 class Gimbal
@@ -91,9 +91,9 @@ private:
   bool mock_mode_ = false;
   double imu_time_offset_ms_ = 0.0;
   mutable std::mutex mutex_;
+  mutable std::mutex serial_tx_mutex_;
 
   GimbalToVision rx_data_;
-  VisionToGimbal tx_data_;
 
   GimbalMode mode_ = GimbalMode::IDLE;
   GimbalState state_;

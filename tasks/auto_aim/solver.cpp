@@ -52,13 +52,6 @@ Solver::Solver(const std::string & config_path) : R_gimbal2world_(Eigen::Matrix3
   p1_ = distort_coeffs_data.size() > 2 ? distort_coeffs_data[2] : 0.0;
   p2_ = distort_coeffs_data.size() > 3 ? distort_coeffs_data[3] : 0.0;
   k3_ = distort_coeffs_data.size() > 4 ? distort_coeffs_data[4] : 0.0;
-
-  // 若启用 Pure-M1 检测器并开启去畸变，重投影调试框时按无畸变针孔模型投影
-  if (
-    yaml["detector_type"] && yaml["detector_type"].as<std::string>() == "pure_m1" &&
-    (!yaml["ifl_use_undistort"] || yaml["ifl_use_undistort"].as<bool>())) {
-    undistorted_input_ = true;
-  }
 }
 
 Eigen::Matrix3d Solver::R_gimbal2world() const { return R_gimbal2world_; }
@@ -72,13 +65,18 @@ void Solver::set_R_gimbal2world(const Eigen::Quaterniond & q)
 //solvePnP（获得姿态）
 void Solver::solve_pnp(Armor & armor) const
 {
+  if (armor.points.size() != 4) return;
   const auto & object_points =
     (armor.type == ArmorType::big) ? BIG_ARMOR_POINTS : SMALL_ARMOR_POINTS;
 
   cv::Vec3d rvec, tvec;
-  cv::solvePnP(
-    object_points, armor.points, camera_matrix_, distort_coeffs_, rvec, tvec, false,
-    cv::SOLVEPNP_IPPE);
+  const cv::Mat dist = undistorted_input_ ? cv::Mat() : distort_coeffs_;
+  const bool ok = cv::solvePnP(
+    object_points, armor.points, camera_matrix_, dist, rvec, tvec, false, cv::SOLVEPNP_IPPE);
+  if (!ok || !std::isfinite(tvec[0]) || !std::isfinite(tvec[1]) || !std::isfinite(tvec[2]) ||
+      tvec[2] <= 0.05) {
+    return;
+  }
 
   Eigen::Vector3d xyz_in_camera;
   cv::cv2eigen(tvec, xyz_in_camera);
@@ -246,9 +244,9 @@ double Solver::oupost_reprojection_error(Armor armor, const double & pitch)
     (armor.type == ArmorType::big) ? BIG_ARMOR_POINTS : SMALL_ARMOR_POINTS;
 
   cv::Vec3d rvec, tvec;
+  const cv::Mat dist = undistorted_input_ ? cv::Mat() : distort_coeffs_;
   cv::solvePnP(
-    object_points, armor.points, camera_matrix_, distort_coeffs_, rvec, tvec, false,
-    cv::SOLVEPNP_IPPE);
+    object_points, armor.points, camera_matrix_, dist, rvec, tvec, false, cv::SOLVEPNP_IPPE);
 
   Eigen::Vector3d xyz_in_camera;
   cv::cv2eigen(tvec, xyz_in_camera);
@@ -299,7 +297,7 @@ double Solver::oupost_reprojection_error(Armor armor, const double & pitch)
 
   // reproject
   std::vector<cv::Point2f> image_points;
-  cv::projectPoints(object_points, _rvec, _tvec, camera_matrix_, distort_coeffs_, image_points);
+  cv::projectPoints(object_points, _rvec, _tvec, camera_matrix_, dist, image_points);
 
   auto error = 0.0;
   for (int i = 0; i < 4; i++) error += cv::norm(armor.points[i] - image_points[i]);
@@ -383,6 +381,21 @@ void Solver::optimize_yaw(Armor & armor, std::optional<double> yaw_prior) const
     }
   }
 
+  // 亚度级精搜（±0.8°，步长 0.2°）：仅额外 9 次零分配投影（<0.002ms），消除 1° 整数步长阶梯量化抖动
+  {
+    const double coarse_yaw = best_yaw;
+    double fine_min_err = 1e10;
+    for (int k = -4; k <= 4; ++k) {
+      const double yaw = tools::limit_rad(coarse_yaw + k * 0.2 * CV_PI / 180.0);
+      const double err =
+        reprojection_error_fast(armor, R_world2cam, t_cam, half_w, half_h, sp, cp, yaw);
+      if (err < fine_min_err) {
+        fine_min_err = err;
+        best_yaw = yaw;
+      }
+    }
+  }
+
   armor.yaw_raw = armor.ypr_in_world[0];
   armor.ypr_in_world[0] = best_yaw;
 }
@@ -457,7 +470,8 @@ std::vector<cv::Point2f> Solver::world2pixel(const std::vector<cv::Point3f> & wo
     return std::vector<cv::Point2f>();
   }
   std::vector<cv::Point2f> pixelPoints;
-  cv::projectPoints(valid_world_points, rvec, tvec, camera_matrix_, distort_coeffs_, pixelPoints);
+  const cv::Mat dist = undistorted_input_ ? cv::Mat() : distort_coeffs_;
+  cv::projectPoints(valid_world_points, rvec, tvec, camera_matrix_, dist, pixelPoints);
   return pixelPoints;
 }
 }  // namespace auto_aim

@@ -34,6 +34,14 @@ public:
 
   std::tuple<cv::Mat, std::list<Armor>, std::chrono::steady_clock::time_point> debug_pop();
 
+  /// 带超时的取出接口：1=成功，0=超时，-1=已停止
+  int debug_pop_for(
+    int timeout_ms, cv::Mat & img_out, std::list<Armor> & armors_out,
+    std::chrono::steady_clock::time_point & t_out);
+
+  /// 清空排队中的旧推理帧（模式切换重入 AUTO_AIM 时调用）
+  void flush();
+
   void stop();
 
 private:

@@ -1,9 +1,11 @@
 #include "planner.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <vector>
 
+#include "tinympc/admm.hpp"
 #include "tools/math_tools.hpp"
 #include "tools/trajectory.hpp"
 #include "tools/yaml.hpp"
@@ -22,6 +24,12 @@ Planner::Planner(const std::string & config_path)
   high_speed_delay_time_ = tools::read<double>(yaml, "high_speed_delay_time");
   low_speed_delay_time_ = tools::read<double>(yaml, "low_speed_delay_time");
   if (yaml["muzzle_height"]) muzzle_height_ = yaml["muzzle_height"].as<double>();
+  if (yaml["default_bullet_speed"]) {
+    default_bullet_speed_ = yaml["default_bullet_speed"].as<double>();
+  }
+  if (yaml["force_default_bullet_speed"]) {
+    force_default_bullet_speed_ = yaml["force_default_bullet_speed"].as<bool>();
+  }
   if (yaml["fire_delay_time"]) {
     const double fire_delay = yaml["fire_delay_time"].as<double>();
     shoot_offset_ = std::clamp(static_cast<int>(std::lround(fire_delay / DT)), 0, HALF_HORIZON - 1);
@@ -31,48 +39,108 @@ Planner::Planner(const std::string & config_path)
   setup_pitch_solver(config_path);
 }
 
+Planner::~Planner()
+{
+  free_solver(yaw_solver_);
+  free_solver(pitch_solver_);
+}
+
+void Planner::free_solver(TinySolver *& solver)
+{
+  if (solver == nullptr) return;
+  delete solver->solution;
+  delete solver->cache;
+  delete solver->settings;
+  delete solver->work;
+  delete solver;
+  solver = nullptr;
+}
+
+void Planner::reset_solver(TinySolver * solver)
+{
+  if (solver == nullptr || solver->work == nullptr) return;
+  auto * w = solver->work;
+  w->x.setZero();
+  w->u.setZero();
+  w->q.setZero();
+  w->r.setZero();
+  w->p.setZero();
+  w->d.setZero();
+  w->v.setZero();
+  w->vnew.setZero();
+  w->z.setZero();
+  w->znew.setZero();
+  w->g.setZero();
+  w->y.setZero();
+}
+
 Plan Planner::plan(Target target, double bullet_speed)
 {
-  // 0. Check bullet speed
-  if (bullet_speed < 10 || bullet_speed > 25) {
-    bullet_speed = 22;
+  return plan_impl(target, bullet_speed, 0.0);
+}
+
+Plan Planner::plan_impl(const Target & target, double bullet_speed, double dt_future)
+{
+  // 0. Check bullet speed (含 NaN 防护)
+  if (
+    force_default_bullet_speed_ || !std::isfinite(bullet_speed) || bullet_speed < 10.0 ||
+    bullet_speed > 30.0) {
+    bullet_speed = default_bullet_speed_;
   }
 
-  // 1. 纯运动学外推 11D 状态（支持任意正/负时间偏移 tau，避免 Target::predict 忽略 dt<=0
-  //    导致整条轨迹偏移 +0.52 s，同时省去 102 次 5 模型 IMM 矩阵运算）
+  // 1. 纯运动学外推 11D 状态（支持任意正/负时间偏移 tau，地面目标不做 vz 线性外推避免红框下坠）
   auto extrapolate_x = [](const Eigen::VectorXd & x, double tau) -> Eigen::VectorXd {
     Eigen::VectorXd out = x;
     out[0] += x[1] * tau;
     out[2] += x[3] * tau;
-    out[4] += std::clamp(x[5] * tau, -0.05, 0.05);
     out[6] = tools::limit_rad(x[6] + x[7] * tau);
     return out;
   };
 
-  // 2. 预估子弹飞行时间，并将基准状态外推到子弹命中时刻 (tau = 0)
-  //    若目标刚重锁尚未收敛（前 3 帧），清零速度外推避免单帧噪声把红框甩飞
+  // 2. 统一将基准状态前推 dt_future（age + delay_time）+ fly_time，彻底消除 target->predict(future) 的 vz 泄漏
   Eigen::VectorXd x_init = target.ekf_x();
+  if (!x_init.allFinite() || x_init.size() < 11) return {false};
   if (!target.is_converged()) {
     x_init[1] = 0.0;
     x_init[3] = 0.0;
     x_init[5] = 0.0;
     x_init[7] = 0.0;
-  }
-  const int armor_num = target.armor_num();
-  Eigen::Vector3d xyz;
-  auto min_dist = 1e10;
-  for (auto & xyza : target.armor_xyza_list()) {
-    auto dist = xyza.head<2>().norm();
-    if (dist < min_dist) {
-      min_dist = dist;
-      xyz = xyza.head<3>();
+  } else {
+    if (target.name == ArmorName::outpost && std::abs(x_init[7]) > 2.0) {
+      x_init[7] = (x_init[7] > 0.0) ? 2.51 : -2.51;
+    }
+    if (dt_future > 0.0) {
+      x_init = extrapolate_x(x_init, dt_future);
     }
   }
+
+  const int armor_num = target.armor_num();
+  if (armor_num <= 0) return {false};
+  Eigen::Vector3d xyz = Eigen::Vector3d::Zero();
+  double min_dist = 1e10;
+  for (int id = 0; id < armor_num; ++id) {
+    const double angle = tools::limit_rad(x_init[6] + id * 2.0 * M_PI / armor_num);
+    const bool use_l_h = (armor_num == 4) && (id == 1 || id == 3);
+    const double r = use_l_h ? (x_init[8] + x_init[9]) : x_init[8];
+    const double ax = x_init[0] - r * std::cos(angle);
+    const double ay = x_init[2] - r * std::sin(angle);
+    const double az = use_l_h ? (x_init[4] + x_init[10]) : x_init[4];
+    const double dist = std::hypot(ax, ay);
+    if (dist < min_dist) {
+      min_dist = dist;
+      xyz << ax, ay, az;
+    }
+  }
+  if (!std::isfinite(min_dist) || min_dist > 1e5) return {false};
+
   auto bullet_traj = tools::Trajectory(bullet_speed, min_dist, xyz.z() - muzzle_height_);
+  if (bullet_traj.unsolvable || !std::isfinite(bullet_traj.fly_time)) {
+    return {false};
+  }
   const Eigen::VectorXd x_hit = extrapolate_x(x_init, bullet_traj.fly_time);
 
   // 3. 以 x_hit 为中心（i = HALF_HORIZON 对应 tau = 0），生成 [-0.50 s, +0.49 s] 参考轨迹
-  double yaw0;
+  double yaw0 = 0.0;
   Trajectory traj;
   try {
     Eigen::Vector4d xyza_hit = Eigen::Vector4d::Zero();
@@ -86,21 +154,47 @@ Plan Planner::plan(Target target, double bullet_speed)
     tools::logger()->warn("Unsolvable target {:.2f}", bullet_speed);
     return {false};
   }
+  if (!traj.allFinite() || !std::isfinite(yaw0)) return {false};
 
-  // 3. Solve yaw
+  // 目标切换或大幅跳变时清空 TinyMPC 残余对偶变量，防止旧帧热启动污染
+  if (!has_prev_yaw0_ || std::abs(tools::limit_rad(yaw0 - prev_yaw0_)) > 0.6) {
+    reset_solver(yaw_solver_);
+    reset_solver(pitch_solver_);
+  }
+  prev_yaw0_ = yaw0;
+  has_prev_yaw0_ = true;
+
+  // 4. Solve yaw（更新 Xref 后必须先刷新 linear_cost，修复 ADMM iter-0 使用旧帧 Xref 污染对偶变量）
   Eigen::VectorXd x0(2);
   x0 << traj(0, 0), traj(1, 0);
   tiny_set_x0(yaw_solver_, x0);
-
   yaw_solver_->work->Xref = traj.block(0, 0, 2, HORIZON);
+  update_linear_cost(yaw_solver_);
   tiny_solve(yaw_solver_);
 
-  // 4. Solve pitch
+  // 5. Solve pitch
   x0 << traj(2, 0), traj(3, 0);
   tiny_set_x0(pitch_solver_, x0);
-
   pitch_solver_->work->Xref = traj.block(2, 0, 2, HORIZON);
+  update_linear_cost(pitch_solver_);
   tiny_solve(pitch_solver_);
+
+  const double sol_yaw = yaw_solver_->work->x(0, HALF_HORIZON);
+  const double sol_yaw_vel = yaw_solver_->work->x(1, HALF_HORIZON);
+  const double sol_yaw_acc = std::clamp(
+    static_cast<double>(yaw_solver_->solution->u(0, HALF_HORIZON)), -max_yaw_acc_, max_yaw_acc_);
+  const double sol_pitch = pitch_solver_->work->x(0, HALF_HORIZON);
+  const double sol_pitch_vel = pitch_solver_->work->x(1, HALF_HORIZON);
+  const double sol_pitch_acc = std::clamp(
+    static_cast<double>(pitch_solver_->solution->u(0, HALF_HORIZON)), -max_pitch_acc_,
+    max_pitch_acc_);
+  if (
+    !std::isfinite(sol_yaw) || !std::isfinite(sol_yaw_vel) || !std::isfinite(sol_yaw_acc) ||
+    !std::isfinite(sol_pitch) || !std::isfinite(sol_pitch_vel) || !std::isfinite(sol_pitch_acc)) {
+    reset_solver(yaw_solver_);
+    reset_solver(pitch_solver_);
+    return {false};
+  }
 
   Plan plan;
   plan.control = true;
@@ -108,13 +202,13 @@ Plan Planner::plan(Target target, double bullet_speed)
   plan.target_yaw = tools::limit_rad(traj(0, HALF_HORIZON) + yaw0);
   plan.target_pitch = traj(2, HALF_HORIZON);
 
-  plan.yaw = tools::limit_rad(yaw_solver_->work->x(0, HALF_HORIZON) + yaw0);
-  plan.yaw_vel = yaw_solver_->work->x(1, HALF_HORIZON);
-  plan.yaw_acc = yaw_solver_->work->u(0, HALF_HORIZON);
+  plan.yaw = tools::limit_rad(sol_yaw + yaw0);
+  plan.yaw_vel = sol_yaw_vel;
+  plan.yaw_acc = sol_yaw_acc;
 
-  plan.pitch = pitch_solver_->work->x(0, HALF_HORIZON);
-  plan.pitch_vel = pitch_solver_->work->x(1, HALF_HORIZON);
-  plan.pitch_acc = pitch_solver_->work->u(0, HALF_HORIZON);
+  plan.pitch = sol_pitch;
+  plan.pitch_vel = sol_pitch_vel;
+  plan.pitch_acc = sol_pitch_acc;
 
   plan.fire =
     std::hypot(
@@ -126,38 +220,47 @@ Plan Planner::plan(Target target, double bullet_speed)
 
 Plan Planner::plan(std::optional<Target> target, double bullet_speed)
 {
-  if (!target.has_value()) return {false};
-
-  double delay_time =
-    std::abs(target->ekf_x()[7]) > decision_speed_ ? high_speed_delay_time_ : low_speed_delay_time_;
-
-  auto future = std::chrono::steady_clock::now() + std::chrono::microseconds(int(delay_time * 1e6));
-
-  if (target->is_converged()) {
-    target->predict(future);
+  if (!target.has_value()) {
+    if (has_prev_yaw0_) {
+      reset_solver(yaw_solver_);
+      reset_solver(pitch_solver_);
+      has_prev_yaw0_ = false;
+    }
+    return {false};
   }
 
-  return plan(*target, bullet_speed);
+  const double delay_time =
+    std::abs(target->ekf_x()[7]) > decision_speed_ ? high_speed_delay_time_ : low_speed_delay_time_;
+  const auto future =
+    std::chrono::steady_clock::now() + std::chrono::microseconds(static_cast<int64_t>(delay_time * 1e6));
+  const double dt_future = std::clamp(tools::delta_time(future, target->last_time()), 0.0, 0.5);
+
+  return plan_impl(*target, bullet_speed, dt_future);
 }
 
 void Planner::setup_yaw_solver(const std::string & config_path)
 {
   auto yaml = tools::load(config_path);
-  auto max_yaw_acc = tools::read<double>(yaml, "max_yaw_acc");
+  max_yaw_acc_ = tools::read<double>(yaml, "max_yaw_acc");
   auto Q_yaw = tools::read<std::vector<double>>(yaml, "Q_yaw");
   auto R_yaw = tools::read<std::vector<double>>(yaml, "R_yaw");
+  if (Q_yaw.size() < 2 || R_yaw.size() < 1) {
+    throw std::runtime_error("[Planner] Q_yaw must have >=2 elements and R_yaw >=1 element");
+  }
 
   Eigen::MatrixXd A{{1, DT}, {0, 1}};
   Eigen::MatrixXd B{{0}, {DT}};
   Eigen::VectorXd f{{0, 0}};
   Eigen::Matrix<double, 2, 1> Q(Q_yaw.data());
   Eigen::Matrix<double, 1, 1> R(R_yaw.data());
-  tiny_setup(&yaw_solver_, A, B, f, Q.asDiagonal(), R.asDiagonal(), 1.0, 2, 1, HORIZON, 0);
+  if (tiny_setup(&yaw_solver_, A, B, f, Q.asDiagonal(), R.asDiagonal(), 1.0, 2, 1, HORIZON, 0) != 0) {
+    throw std::runtime_error("[Planner] tiny_setup failed for yaw_solver");
+  }
 
   Eigen::MatrixXd x_min = Eigen::MatrixXd::Constant(2, HORIZON, -1e17);
   Eigen::MatrixXd x_max = Eigen::MatrixXd::Constant(2, HORIZON, 1e17);
-  Eigen::MatrixXd u_min = Eigen::MatrixXd::Constant(1, HORIZON - 1, -max_yaw_acc);
-  Eigen::MatrixXd u_max = Eigen::MatrixXd::Constant(1, HORIZON - 1, max_yaw_acc);
+  Eigen::MatrixXd u_min = Eigen::MatrixXd::Constant(1, HORIZON - 1, -max_yaw_acc_);
+  Eigen::MatrixXd u_max = Eigen::MatrixXd::Constant(1, HORIZON - 1, max_yaw_acc_);
   tiny_set_bound_constraints(yaw_solver_, x_min, x_max, u_min, u_max);
 
   yaw_solver_->settings->max_iter = 10;
@@ -166,32 +269,41 @@ void Planner::setup_yaw_solver(const std::string & config_path)
 void Planner::setup_pitch_solver(const std::string & config_path)
 {
   auto yaml = tools::load(config_path);
-  auto max_pitch_acc = tools::read<double>(yaml, "max_pitch_acc");
+  max_pitch_acc_ = tools::read<double>(yaml, "max_pitch_acc");
   auto Q_pitch = tools::read<std::vector<double>>(yaml, "Q_pitch");
   auto R_pitch = tools::read<std::vector<double>>(yaml, "R_pitch");
+  if (Q_pitch.size() < 2 || R_pitch.size() < 1) {
+    throw std::runtime_error("[Planner] Q_pitch must have >=2 elements and R_pitch >=1 element");
+  }
 
   Eigen::MatrixXd A{{1, DT}, {0, 1}};
   Eigen::MatrixXd B{{0}, {DT}};
   Eigen::VectorXd f{{0, 0}};
   Eigen::Matrix<double, 2, 1> Q(Q_pitch.data());
   Eigen::Matrix<double, 1, 1> R(R_pitch.data());
-  tiny_setup(&pitch_solver_, A, B, f, Q.asDiagonal(), R.asDiagonal(), 1.0, 2, 1, HORIZON, 0);
+  if (
+    tiny_setup(&pitch_solver_, A, B, f, Q.asDiagonal(), R.asDiagonal(), 1.0, 2, 1, HORIZON, 0) !=
+    0) {
+    throw std::runtime_error("[Planner] tiny_setup failed for pitch_solver");
+  }
 
   Eigen::MatrixXd x_min = Eigen::MatrixXd::Constant(2, HORIZON, -1e17);
   Eigen::MatrixXd x_max = Eigen::MatrixXd::Constant(2, HORIZON, 1e17);
-  Eigen::MatrixXd u_min = Eigen::MatrixXd::Constant(1, HORIZON - 1, -max_pitch_acc);
-  Eigen::MatrixXd u_max = Eigen::MatrixXd::Constant(1, HORIZON - 1, max_pitch_acc);
+  Eigen::MatrixXd u_min = Eigen::MatrixXd::Constant(1, HORIZON - 1, -max_pitch_acc_);
+  Eigen::MatrixXd u_max = Eigen::MatrixXd::Constant(1, HORIZON - 1, max_pitch_acc_);
   tiny_set_bound_constraints(pitch_solver_, x_min, x_max, u_min, u_max);
 
   pitch_solver_->settings->max_iter = 10;
 }
 
 Eigen::Matrix<double, 2, 1> Planner::aim_state(
-  const Eigen::VectorXd & x, int armor_num, double bullet_speed, Eigen::Vector4d * out_xyza) const
+  const Eigen::VectorXd & x, int armor_num, double bullet_speed, Eigen::Vector4d * out_xyza,
+  int * out_id) const
 {
   Eigen::Vector3d xyz = Eigen::Vector3d::Zero();
   double yaw = 0.0;
   double min_dist = 1e10;
+  int best_id = 0;
 
   for (int id = 0; id < armor_num; ++id) {
     const double angle = tools::limit_rad(x[6] + id * 2.0 * M_PI / armor_num);
@@ -205,10 +317,14 @@ Eigen::Matrix<double, 2, 1> Planner::aim_state(
       min_dist = dist;
       xyz << ax, ay, az;
       yaw = angle;
+      best_id = id;
     }
   }
   if (out_xyza != nullptr) {
     *out_xyza = Eigen::Vector4d(xyz.x(), xyz.y(), xyz.z(), yaw);
+  }
+  if (out_id != nullptr) {
+    *out_id = best_id;
   }
 
   auto azim = std::atan2(xyz.y(), xyz.x());
@@ -225,26 +341,44 @@ Trajectory Planner::get_trajectory(
     Eigen::VectorXd out = x0;
     out[0] += x0[1] * tau;
     out[2] += x0[3] * tau;
-    out[4] += std::clamp(x0[5] * tau, -0.05, 0.05);
     out[6] = tools::limit_rad(x0[6] + x0[7] * tau);
     return out;
   };
 
+  // 预采样 [-HALF_HORIZON-1 .. HALF_HORIZON] 共 HORIZON+2 点及其板号，
+  // 切板边界自动退回同板单边差分，杜绝切板瞬间向 MPC 注入 7~15 rad/s 虚假初速尖峰！
+  std::array<Eigen::Vector2d, HORIZON + 2> yp;
+  std::array<int, HORIZON + 2> ids;
+  for (int k = 0; k < HORIZON + 2; ++k) {
+    const double tau = DT * (k - HALF_HORIZON - 1);
+    yp[k] = aim_state(extrapolate_x(tau), armor_num, bullet_speed, nullptr, &ids[k]);
+  }
+
   Trajectory traj;
-  auto yaw_pitch_last = aim_state(extrapolate_x(-DT * (HALF_HORIZON + 1)), armor_num, bullet_speed);
-  auto yaw_pitch = aim_state(extrapolate_x(-DT * HALF_HORIZON), armor_num, bullet_speed);
+  for (int i = 0; i < HORIZON; ++i) {
+    const int k = i + 1;
+    double yaw_vel = 0.0;
+    double pitch_vel = 0.0;
+    if (ids[k - 1] == ids[k] && ids[k + 1] == ids[k]) {
+      yaw_vel = tools::limit_rad(yp[k + 1](0) - yp[k - 1](0)) / (2.0 * DT);
+      pitch_vel = (yp[k + 1](1) - yp[k - 1](1)) / (2.0 * DT);
+    } else if (ids[k + 1] == ids[k]) {
+      yaw_vel = tools::limit_rad(yp[k + 1](0) - yp[k](0)) / DT;
+      pitch_vel = (yp[k + 1](1) - yp[k](1)) / DT;
+    } else if (ids[k - 1] == ids[k]) {
+      yaw_vel = tools::limit_rad(yp[k](0) - yp[k - 1](0)) / DT;
+      pitch_vel = (yp[k](1) - yp[k - 1](1)) / DT;
+    }
+    traj.col(i) << tools::limit_rad(yp[k](0) - yaw0), yaw_vel, yp[k](1), pitch_vel;
+  }
 
-  for (int i = 0; i < HORIZON; i++) {
-    const double tau_next = DT * (i - HALF_HORIZON + 1);
-    auto yaw_pitch_next = aim_state(extrapolate_x(tau_next), armor_num, bullet_speed);
-
-    auto yaw_vel = tools::limit_rad(yaw_pitch_next(0) - yaw_pitch_last(0)) / (2 * DT);
-    auto pitch_vel = (yaw_pitch_next(1) - yaw_pitch_last(1)) / (2 * DT);
-
-    traj.col(i) << tools::limit_rad(yaw_pitch(0) - yaw0), yaw_vel, yaw_pitch(1), pitch_vel;
-
-    yaw_pitch_last = yaw_pitch;
-    yaw_pitch = yaw_pitch_next;
+  // 从 HALF_HORIZON 向两侧连续解缠相对 yaw，避免近距高速跨 ±π 出现 2π 跳变
+  traj(0, HALF_HORIZON) = tools::limit_rad(yp[HALF_HORIZON + 1](0) - yaw0);
+  for (int i = HALF_HORIZON + 1; i < HORIZON; ++i) {
+    traj(0, i) = traj(0, i - 1) + tools::limit_rad(yp[i + 1](0) - yp[i](0));
+  }
+  for (int i = HALF_HORIZON - 1; i >= 0; --i) {
+    traj(0, i) = traj(0, i + 1) + tools::limit_rad(yp[i + 1](0) - yp[i + 2](0));
   }
 
   return traj;

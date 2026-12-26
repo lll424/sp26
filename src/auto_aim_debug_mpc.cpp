@@ -27,8 +27,8 @@
 using namespace std::chrono_literals;
 
 const std::string keys =
-  "{help h usage ? |                        | 输出命令行参数说明}"
-  "{@config-path   | configs/sentry.yaml | 位置参数，yaml配置文件路径 }";
+  "{help h usage ? |                            | 输出命令行参数说明}"
+  "{@config-path   | configs/infantry_mpc.yaml  | 位置参数，yaml配置文件路径 }";
 
 int main(int argc, char * argv[])
 {
@@ -55,10 +55,11 @@ int main(int argc, char * argv[])
   if (use_pure_m1) {
     m1_detector = std::make_unique<auto_aim::PureM1Detector>(config_path, true);
   } else {
-    yolo_detector = std::make_unique<auto_aim::multithread::MultiThreadDetector>(config_path, true);
+    yolo_detector = std::make_unique<auto_aim::multithread::MultiThreadDetector>(config_path, false);
   }
 
   auto_aim::Solver solver(config_path);
+  if (use_pure_m1) solver.set_undistorted_input(m1_detector->use_undistort());
   auto_aim::Tracker tracker(config_path, solver);
   auto_aim::Planner planner(config_path);
 
@@ -81,6 +82,8 @@ int main(int argc, char * argv[])
         yolo_detector->push(std::move(cap_img), cap_t);
       }
     }
+    if (m1_detector) m1_detector->stop();
+    if (yolo_detector) yolo_detector->stop();
   });
 
   auto plan_thread = std::thread([&]() {
@@ -94,13 +97,17 @@ int main(int argc, char * argv[])
 
     while (!quit) {
       auto target = target_queue.front();
+      if (target.has_value() &&
+          tools::delta_time(std::chrono::steady_clock::now(), target->last_time()) > 0.25) {
+        target = std::nullopt;
+      }
       auto gs = gimbal.state();
       auto plan = planner.plan(target, gs.bullet_speed);
 
       // 真机闭环开火门控（带施密特滞回 + 20ms 防频闪）：
-      // 1) 扣除约 45ms 云台稳态跟枪滞后提前量，避免误杀稳态窗口；
+      // 1) 扣除限幅后的云台稳态跟枪滞后提前量，避免误杀稳态窗口且防止切板高角速掩盖甩枪误差；
       // 2) 开启/关闭采用 1.0x / 1.3x 滞回并容忍 20ms plan.fire 瞬时抖动，防止拨弹盘被频繁刹停；
-      // 3) 切板瞬间云台偏出 1.3x 窗口或 plan.fire 连续断开超过 20ms 时立即停火。
+      // 3) 切板瞬间云台偏出 1.3x 窗口或规划轨迹偏离目标板时立即停火。
       bool safe_fire = false;
       if (plan.control && target.has_value() && target->is_converged()) {
         const auto & x = target->ekf_x();
@@ -109,17 +116,20 @@ int main(int argc, char * argv[])
         const double yaw_tol_on = std::clamp(std::atan2(1.00 * half_w, dist), 0.019, 0.050);
         const double pitch_tol_on = std::clamp(std::atan2(1.05 * 0.028, dist), 0.013, 0.034);
         constexpr double kGimbalFollowLag = 0.045;  // s，实测云台相对 plan 的跟枪滞后
-        const double expected_yaw = tools::limit_rad(plan.yaw - plan.yaw_vel * kGimbalFollowLag);
-        const double expected_pitch = plan.pitch - plan.pitch_vel * kGimbalFollowLag;
+        const double lag_comp_y = std::clamp(plan.yaw_vel * kGimbalFollowLag, -0.025, 0.025);
+        const double lag_comp_p = std::clamp(plan.pitch_vel * kGimbalFollowLag, -0.020, 0.020);
+        const double expected_yaw = tools::limit_rad(plan.yaw - lag_comp_y);
+        const double expected_pitch = plan.pitch - lag_comp_p;
         const double err_y = std::abs(tools::limit_rad(gs.yaw - expected_yaw));
         const double err_p = std::abs(gs.pitch - expected_pitch);
+        const double traj_err_y = std::abs(tools::limit_rad(plan.yaw - plan.target_yaw));
 
-        plan_fire_off_ticks = plan.fire ? 0 : (plan_fire_off_ticks + 1);
+        plan_fire_off_ticks = plan.fire ? 0 : std::min(plan_fire_off_ticks + 1, 99);
         if (!was_firing) {
           safe_fire = plan.fire && (err_y < yaw_tol_on) && (err_p < pitch_tol_on);
         } else {
-          safe_fire =
-            (plan_fire_off_ticks <= 2) && (err_y < 1.30 * yaw_tol_on) && (err_p < 1.30 * pitch_tol_on);
+          safe_fire = (plan_fire_off_ticks <= 2) && (traj_err_y < 1.30 * yaw_tol_on) &&
+                      (err_y < 1.30 * yaw_tol_on) && (err_p < 1.30 * pitch_tol_on);
         }
       } else {
         plan_fire_off_ticks = 99;
@@ -155,9 +165,11 @@ int main(int argc, char * argv[])
       data["fire"] = safe_fire ? 1 : 0;
       data["plan_fire"] = plan.fire ? 1 : 0;
       data["fired"] = fired ? 1 : 0;
+      data["bullet_speed"] = gs.bullet_speed;
 
       if (target.has_value()) {
         const auto & ex = target->ekf_x();
+        data["dist"] = std::hypot(ex[0], ex[2]);
         data["target_z"] = ex[4];
         data["target_vz"] = ex[5];
         data["w"] = ex[7];
@@ -185,6 +197,15 @@ int main(int argc, char * argv[])
 
   auto fps_window_start = std::chrono::steady_clock::now();
   int fps_frames = 0;
+  int m1_raw_frames = 0;
+  int m1_pass_frames = 0;
+  int m1_enemy_frames = 0;
+  int m1_swaps = 0;
+  int m1_rej = 0;
+  int m1_cls_sum[3] = {0, 0, 0};
+  double m1_dist_sum = 0.0;
+  int m1_dist_cnt = 0;
+  int trk_ok_frames = 0;
   double age_sum_ms = 0.0;
   double current_fps = 0.0;
 
@@ -196,7 +217,12 @@ int main(int argc, char * argv[])
 
     if (use_pure_m1) {
       std::vector<tav_pose::Detection> dets;
-      if (!m1_detector->pop_detections(img, dets, t) || img.empty()) break;
+      const auto st = m1_detector->pop_detections_for(img, dets, t, 100);
+      if (st == auto_aim::PureM1Detector::PopStatus::Stopped) break;
+      if (st == auto_aim::PureM1Detector::PopStatus::Timeout || img.empty()) {
+        if (cv::waitKey(1) == 'q') break;
+        continue;
+      }
       q = gimbal.q(t);
       solver.set_R_gimbal2world(q);
 
@@ -207,17 +233,30 @@ int main(int argc, char * argv[])
         img, dets, solver.R_gimbal2world(),
         has_prior ? std::optional<auto_aim::ArmorName>(prior_name) : std::nullopt,
         has_prior ? &prior_xyza : nullptr);
+      const auto diag = m1_detector->last_diag();
+      if (diag.raw_dets > 0) m1_raw_frames++;
+      if (diag.gate_passed > 0) m1_pass_frames++;
+      if (diag.color_enemy > 0) m1_enemy_frames++;
+      m1_swaps += diag.mirror_swaps;
+      m1_rej += diag.phys_rejected;
+      for (int c = 0; c < 3; ++c) m1_cls_sum[c] += diag.cls_counts[c];
+      if (diag.mean_dist_m > 0.0) {
+        m1_dist_sum += diag.mean_dist_m;
+        m1_dist_cnt++;
+      }
     } else {
-      auto [pop_img, pop_armors, pop_t] = yolo_detector->debug_pop();
-      if (pop_img.empty()) break;
-      img = std::move(pop_img);
-      armors = std::move(pop_armors);
-      t = pop_t;
+      const int st = yolo_detector->debug_pop_for(100, img, armors, t);
+      if (st < 0) break;
+      if (st == 0 || img.empty()) {
+        if (cv::waitKey(1) == 'q') break;
+        continue;
+      }
       q = gimbal.q(t);
       solver.set_R_gimbal2world(q);
     }
 
     auto targets = tracker.track(armors, t);
+    if (tracker.state() == "tracking") trk_ok_frames++;
     if (!targets.empty())
       target_queue.push(targets.front());
     else
@@ -229,17 +268,42 @@ int main(int argc, char * argv[])
     const double fps_elapsed = tools::delta_time(t_now, fps_window_start);
     if (fps_elapsed >= 1.0) {
       current_fps = fps_frames / fps_elapsed;
-      tools::logger()->info(
-        "[FPS] {:.1f} fps | age: {:.1f} ms | state: {} | det: {}", current_fps,
-        age_sum_ms / fps_frames, tracker.state(), use_pure_m1 ? "pure_m1" : "yolo");
+      if (use_pure_m1) {
+        const double avg_d = (m1_dist_cnt > 0) ? (m1_dist_sum / m1_dist_cnt) : 0.0;
+        const auto gs_log = gimbal.state();
+        tools::logger()->info(
+          "[FPS] {:.1f} fps | age: {:.1f} ms | state: {} (trk={}/{}) | v0={:.1f} | det: pure_m1 "
+          "(raw={}, m1={}, col={}, c1/3/s={}/{}/{}, swap={}, rej={}, d={:.2f}m)",
+          current_fps, age_sum_ms / fps_frames, tracker.state(), trk_ok_frames, fps_frames,
+          gs_log.bullet_speed, m1_raw_frames, m1_pass_frames, m1_enemy_frames, m1_cls_sum[0],
+          m1_cls_sum[1], m1_cls_sum[2], m1_swaps, m1_rej, avg_d);
+      } else {
+        tools::logger()->info(
+          "[FPS] {:.1f} fps | age: {:.1f} ms | state: {} | det: yolo", current_fps,
+          age_sum_ms / fps_frames, tracker.state());
+      }
       fps_window_start = t_now;
       fps_frames = 0;
+      m1_raw_frames = 0;
+      m1_pass_frames = 0;
+      m1_enemy_frames = 0;
+      m1_swaps = 0;
+      m1_rej = 0;
+      m1_cls_sum[0] = m1_cls_sum[1] = m1_cls_sum[2] = 0;
+      m1_dist_sum = 0.0;
+      m1_dist_cnt = 0;
+      trk_ok_frames = 0;
       age_sum_ms = 0.0;
     }
 
-    // 绘制当前帧检出的装甲板（青色框）便于核对 Pure-M1 检出与颜色
+    // 绘制当前帧检出的装甲板（青色框 + 类别与3D测距）便于核对 Pure-M1 对齐度与分类稳定性
     for (const auto & a : armors) {
       if (a.points.size() == 4) tools::draw_points(img, a.points, {255, 255, 0});
+      if (a.has_direct_pose) {
+        tools::draw_text(
+          img, fmt::format("{} {:.2f}m", auto_aim::ARMOR_NAMES[a.name], a.xyz_in_camera.norm()),
+          {static_cast<int>(a.box.x), std::max(25, static_cast<int>(a.box.y) - 8)}, {255, 255, 0});
+      }
     }
 
     if (!targets.empty()) {
@@ -273,6 +337,7 @@ int main(int argc, char * argv[])
   }
 
   quit = true;
+  camera.stop();
   if (m1_detector) m1_detector->stop();
   if (yolo_detector) yolo_detector->stop();
   if (detect_thread.joinable()) detect_thread.join();

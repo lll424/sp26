@@ -29,19 +29,19 @@ public:
     Target & target, std::chrono::steady_clock::time_point & timestamp, io::GimbalState gs,
     bool to_now = true);
 
-  double angle;      ///
-  double t_gap = 0;  ///
+  double angle = 0.0;  ///
+  double t_gap = 0;    ///
 
 private:
   SmallTarget target_;
-  double yaw_offset_;
-  double pitch_offset_;
+  double yaw_offset_ = 0.0;
+  double pitch_offset_ = 0.0;
 
-  double fire_gap_time_;
-  double predict_time_;
+  double fire_gap_time_ = 0.7;
+  double predict_time_ = 0.12;
 
   int mistake_count_ = 0;
-  bool switch_fanblade_;
+  bool switch_fanblade_ = true;
 
   double last_yaw_ = 0;
   double last_pitch_ = 0;

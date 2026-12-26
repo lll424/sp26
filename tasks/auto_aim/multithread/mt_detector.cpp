@@ -88,9 +88,30 @@ void MultiThreadDetector::stop()
   pop_cv_.notify_all();
 }
 
+void MultiThreadDetector::flush()
+{
+  std::deque<QueueItem> drained;
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    drained.swap(queue_);
+  }
+  for (auto & item : drained) {
+    std::get<2>(item).wait();
+  }
+  if (!drained.empty()) {
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      for (auto & item : drained) {
+        free_requests_.push_back(std::move(std::get<2>(item)));
+      }
+    }
+    free_cv_.notify_all();
+  }
+}
+
 void MultiThreadDetector::push(cv::Mat img, std::chrono::steady_clock::time_point t)
 {
-  if (img.empty()) return;
+  if (img.empty() || img.type() != CV_8UC3) return;
 
   ov::InferRequest infer_request;
   {
@@ -101,19 +122,29 @@ void MultiThreadDetector::push(cv::Mat img, std::chrono::steady_clock::time_poin
     free_requests_.pop_back();
   }
 
-  const double scale = std::min(640.0 / img.rows, 640.0 / img.cols);
-  const int h = static_cast<int>(img.rows * scale);
-  const int w = static_cast<int>(img.cols * scale);
+  try {
+    const double scale = std::min(640.0 / img.rows, 640.0 / img.cols);
+    const int h = std::clamp(static_cast<int>(img.rows * scale), 1, 640);
+    const int w = std::clamp(static_cast<int>(img.cols * scale), 1, 640);
 
-  // 直接将缩放后的图像写入 OpenVINO 自己持有的 input_tensor 缓冲区：
-  // 彻底修复原先包装局部 cv::Mat 裸指针在 start_async() 后立即析构导致的 Use-After-Free
-  ov::Tensor input_tensor = infer_request.get_input_tensor();
-  cv::Mat input(640, 640, CV_8UC3, input_tensor.data<uint8_t>());
-  cv::resize(img, input(cv::Rect(0, 0, w, h)), {w, h});
-  if (h < 640) input(cv::Rect(0, h, 640, 640 - h)).setTo(0);
-  if (w < 640) input(cv::Rect(w, 0, 640 - w, h)).setTo(0);
+    // 直接将缩放后的图像写入 OpenVINO 自己持有的 input_tensor 缓冲区：
+    // 彻底修复原先包装局部 cv::Mat 裸指针在 start_async() 后立即析构导致的 Use-After-Free
+    ov::Tensor input_tensor = infer_request.get_input_tensor();
+    cv::Mat input(640, 640, CV_8UC3, input_tensor.data<uint8_t>());
+    cv::resize(img, input(cv::Rect(0, 0, w, h)), {w, h});
+    if (h < 640) input(cv::Rect(0, h, 640, 640 - h)).setTo(0);
+    if (w < 640) input(cv::Rect(w, 0, 640 - w, h)).setTo(0);
 
-  infer_request.start_async();
+    infer_request.start_async();
+  } catch (const std::exception & e) {
+    tools::logger()->warn("[MultiThreadDetector] push exception: {}", e.what());
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      free_requests_.push_back(std::move(infer_request));
+    }
+    free_cv_.notify_one();
+    return;
+  }
 
   std::optional<ov::InferRequest> evicted_req;
   {
@@ -179,13 +210,17 @@ MultiThreadDetector::debug_pop()
   }
 
   auto & [img, t, infer_request] = item;
-  infer_request.wait();
-
-  auto output_tensor = infer_request.get_output_tensor();
-  auto output_shape = output_tensor.get_shape();
-  cv::Mat output(output_shape[1], output_shape[2], CV_32F, output_tensor.data());
-  const double scale = std::min(640.0 / img.rows, 640.0 / img.cols);
-  auto armors = yolo_.postprocess(scale, output, img, 0);  // 暂不支持 ROI
+  std::list<Armor> armors;
+  try {
+    infer_request.wait();
+    auto output_tensor = infer_request.get_output_tensor();
+    auto output_shape = output_tensor.get_shape();
+    cv::Mat output(output_shape[1], output_shape[2], CV_32F, output_tensor.data());
+    const double scale = std::min(640.0 / img.rows, 640.0 / img.cols);
+    armors = yolo_.postprocess(scale, output, img, 0);  // 暂不支持 ROI
+  } catch (const std::exception & e) {
+    tools::logger()->warn("[MultiThreadDetector] pop exception: {}", e.what());
+  }
 
   // 归还 InferRequest 供下一帧复用
   {
@@ -195,6 +230,63 @@ MultiThreadDetector::debug_pop()
   free_cv_.notify_one();
 
   return {std::move(img), std::move(armors), t};
+}
+
+int MultiThreadDetector::debug_pop_for(
+  int timeout_ms, cv::Mat & img_out, std::list<Armor> & armors_out,
+  std::chrono::steady_clock::time_point & t_out)
+{
+  QueueItem item;
+  std::vector<ov::InferRequest> skipped_reqs;
+  {
+    std::unique_lock<std::mutex> lk(mtx_);
+    if (!pop_cv_.wait_for(
+          lk, std::chrono::milliseconds(timeout_ms),
+          [this] { return !queue_.empty() || stopped_; })) {
+      return 0;
+    }
+    if (queue_.empty()) return -1;
+    while (queue_.size() > 1 &&
+           std::get<2>(queue_.back()).wait_for(std::chrono::milliseconds(0))) {
+      skipped_reqs.push_back(std::move(std::get<2>(queue_.front())));
+      queue_.pop_front();
+    }
+    item = std::move(queue_.front());
+    queue_.pop_front();
+  }
+
+  if (!skipped_reqs.empty()) {
+    for (auto & req : skipped_reqs) req.wait();
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      for (auto & req : skipped_reqs) free_requests_.push_back(std::move(req));
+    }
+    free_cv_.notify_all();
+  }
+
+  auto & [img, t, infer_request] = item;
+  std::list<Armor> armors;
+  try {
+    infer_request.wait();
+    auto output_tensor = infer_request.get_output_tensor();
+    auto output_shape = output_tensor.get_shape();
+    cv::Mat output(output_shape[1], output_shape[2], CV_32F, output_tensor.data());
+    const double scale = std::min(640.0 / img.rows, 640.0 / img.cols);
+    armors = yolo_.postprocess(scale, output, img, 0);
+  } catch (const std::exception & e) {
+    tools::logger()->warn("[MultiThreadDetector] pop exception: {}", e.what());
+  }
+
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    free_requests_.push_back(std::move(infer_request));
+  }
+  free_cv_.notify_one();
+
+  img_out = std::move(img);
+  armors_out = std::move(armors);
+  t_out = t;
+  return 1;
 }
 
 }  // namespace multithread

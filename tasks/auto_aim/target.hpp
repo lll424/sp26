@@ -18,11 +18,11 @@ namespace auto_aim
 class Target
 {
 public:
-  ArmorName name;
-  ArmorType armor_type;
-  ArmorPriority priority;
-  bool jumped;
-  int last_id;  // debug only
+  ArmorName name = ArmorName::not_armor;
+  ArmorType armor_type = ArmorType::small;
+  ArmorPriority priority = ArmorPriority::fifth;
+  bool jumped = false;
+  int last_id = 0;  // debug only
 
   Target() = default;
   Target(
@@ -69,11 +69,11 @@ private:
     bool alive = true;
   };
 
-  int armor_num_;
-  int switch_count_;
-  int update_count_;
+  int armor_num_ = 4;
+  int switch_count_ = 0;
+  int update_count_ = 0;
 
-  bool is_switch_, is_converged_;
+  bool is_switch_ = false, is_converged_ = false;
 
   tools::ExtendedKalmanFilter ekf_;
   double g_pos_ = 1.0;
@@ -93,7 +93,8 @@ private:
 
   bool update_single_model_batch(
     RadiusModel & model, const std::vector<Armor> & armors,
-    const std::array<double, 2> & shared_yaw_scales, int max_m_vis, double & log_likelihood);
+    const std::array<double, 2> & shared_yaw_scales, int max_m_vis, bool lock_this_model,
+    double & log_likelihood);
   void fuse_models();
   bool is_state_valid(const Eigen::VectorXd & x) const;
   bool pass_assoc_gate(
