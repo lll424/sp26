@@ -93,10 +93,10 @@ pitch_offset: 0.0      # degree，实弹标定
 # 注意：填了 t_camera2gimbal[2]=-0.084 后，坐标原点已自动移到 IMU/云台中心（不再是相机中心），
 # 原先枪口比相机高 70mm、相机比 IMU 低 84mm -> 枪口相对 IMU 约 -0.014m（先设为 0.0，避免重复扣除 84mm）。
 muzzle_height: 0.0
-# 拨弹延迟提前量（s），对应电控收到开火指令到子弹飞出枪口的时间
-fire_delay_time: 0.02
-# 开火轨迹重合容差（rad，0.012 rad ≈ 0.69°；避免 TinyMPC 稳态微小波动导致拨弹盘频繁启停）
-fire_thresh: 0.012
+# 拨弹延迟提前量（s），对应电控收到开火指令到子弹飞出枪口的时间（提前 50ms 预起转拨弹盘，进板即出弹、切板前提前停火不空弹）
+fire_delay_time: 0.05
+# 开火轨迹重合容差（rad，0.020 rad ≈ 1.15°，匹配 17mm 弹丸真实物理命中包络，避免切板前后过早截断拉低射频）
+fire_thresh: 0.020
 decision_speed: 7      # rad/s
 high_speed_delay_time: 0.170  # s，按实测云台稳态跟枪滞后(~98ms)+拨弹出膛(~55ms)校准
 low_speed_delay_time: 0.160   # s

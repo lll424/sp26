@@ -141,15 +141,22 @@ Plan Planner::plan_impl(const Target & target, double bullet_speed, double dt_fu
 
   // 3. 以 x_hit 为中心（i = HALF_HORIZON 对应 tau = 0），生成 [-0.50 s, +0.49 s] 参考轨迹
   double yaw0 = 0.0;
+  int hit_id = -1;
   Trajectory traj;
   try {
     Eigen::Vector4d xyza_hit = Eigen::Vector4d::Zero();
-    yaw0 = aim_state(x_hit, armor_num, bullet_speed, &xyza_hit)(0);
+    yaw0 = aim_state(x_hit, armor_num, bullet_speed, &xyza_hit, &hit_id, locked_plate_id_)(0);
+    // 目标大幅跳变（切车）时释放旧板锁并重选，防止旧目标的 plate_id 影响新目标
+    if (has_prev_yaw0_ && std::abs(tools::limit_rad(yaw0 - prev_yaw0_)) > 0.6) {
+      locked_plate_id_ = -1;
+      yaw0 = aim_state(x_hit, armor_num, bullet_speed, &xyza_hit, &hit_id, -1)(0);
+    }
+    locked_plate_id_ = hit_id;
     {
       std::lock_guard<std::mutex> lk(debug_mtx_);
       debug_xyza = xyza_hit;
     }
-    traj = get_trajectory(x_hit, armor_num, yaw0, bullet_speed);
+    traj = get_trajectory(x_hit, armor_num, yaw0, bullet_speed, hit_id);
   } catch (const std::exception & e) {
     tools::logger()->warn("Unsolvable target {:.2f}", bullet_speed);
     return {false};
@@ -226,6 +233,7 @@ Plan Planner::plan(std::optional<Target> target, double bullet_speed)
       reset_solver(pitch_solver_);
       has_prev_yaw0_ = false;
     }
+    locked_plate_id_ = -1;
     return {false};
   }
 
@@ -298,12 +306,18 @@ void Planner::setup_pitch_solver(const std::string & config_path)
 
 Eigen::Matrix<double, 2, 1> Planner::aim_state(
   const Eigen::VectorXd & x, int armor_num, double bullet_speed, Eigen::Vector4d * out_xyza,
-  int * out_id) const
+  int * out_id, int preferred_id) const
 {
-  Eigen::Vector3d xyz = Eigen::Vector3d::Zero();
-  double yaw = 0.0;
+  constexpr double kPlateSwitchHystM = 0.020;  // 2.0 cm 切板距离迟滞（约 2.8°），消除 45° 临界线红框左右横跳
+  Eigen::Vector3d best_xyz = Eigen::Vector3d::Zero();
+  double best_yaw = 0.0;
   double min_dist = 1e10;
   int best_id = 0;
+
+  bool has_pref = false;
+  Eigen::Vector3d pref_xyz = Eigen::Vector3d::Zero();
+  double pref_yaw = 0.0;
+  double pref_dist = 1e10;
 
   for (int id = 0; id < armor_num; ++id) {
     const double angle = tools::limit_rad(x[6] + id * 2.0 * M_PI / armor_num);
@@ -315,27 +329,46 @@ Eigen::Matrix<double, 2, 1> Planner::aim_state(
     const double dist = std::hypot(ax, ay);
     if (dist < min_dist) {
       min_dist = dist;
-      xyz << ax, ay, az;
-      yaw = angle;
+      best_xyz << ax, ay, az;
+      best_yaw = angle;
       best_id = id;
     }
+    if (id == preferred_id) {
+      has_pref = true;
+      pref_dist = dist;
+      pref_xyz << ax, ay, az;
+      pref_yaw = angle;
+    }
   }
+
+  // 若优先保持的板仅比最近板远 <= 2.0 cm，则保持锁定该板不跳变
+  Eigen::Vector3d xyz = best_xyz;
+  double yaw = best_yaw;
+  double sel_dist = min_dist;
+  int sel_id = best_id;
+  if (has_pref && preferred_id != best_id && pref_dist <= min_dist + kPlateSwitchHystM) {
+    xyz = pref_xyz;
+    yaw = pref_yaw;
+    sel_dist = pref_dist;
+    sel_id = preferred_id;
+  }
+
   if (out_xyza != nullptr) {
     *out_xyza = Eigen::Vector4d(xyz.x(), xyz.y(), xyz.z(), yaw);
   }
   if (out_id != nullptr) {
-    *out_id = best_id;
+    *out_id = sel_id;
   }
 
   auto azim = std::atan2(xyz.y(), xyz.x());
-  auto bullet_traj = tools::Trajectory(bullet_speed, min_dist, xyz.z() - muzzle_height_);
+  auto bullet_traj = tools::Trajectory(bullet_speed, sel_dist, xyz.z() - muzzle_height_);
   if (bullet_traj.unsolvable) throw std::runtime_error("Unsolvable bullet trajectory!");
 
   return {tools::limit_rad(azim + yaw_offset_), -bullet_traj.pitch - pitch_offset_};
 }
 
 Trajectory Planner::get_trajectory(
-  const Eigen::VectorXd & x0, int armor_num, double yaw0, double bullet_speed)
+  const Eigen::VectorXd & x0, int armor_num, double yaw0, double bullet_speed, int hit_id)
 {
   auto extrapolate_x = [&](double tau) -> Eigen::VectorXd {
     Eigen::VectorXd out = x0;
@@ -346,12 +379,25 @@ Trajectory Planner::get_trajectory(
   };
 
   // 预采样 [-HALF_HORIZON-1 .. HALF_HORIZON] 共 HORIZON+2 点及其板号，
-  // 切板边界自动退回同板单边差分，杜绝切板瞬间向 MPC 注入 7~15 rad/s 虚假初速尖峰！
+  // 沿时间正向传递 2.0 cm 切板迟滞，保证整个预测窗与当前锁定板一致、无临界角闪跳，
+  // 且切板边界退回同板单边差分，杜绝切板瞬间向 MPC 注入虚假初速尖峰。
   std::array<Eigen::Vector2d, HORIZON + 2> yp;
   std::array<int, HORIZON + 2> ids;
+  int cur_pref = (std::abs(x0[7]) < 0.2) ? hit_id : -1;
   for (int k = 0; k < HORIZON + 2; ++k) {
     const double tau = DT * (k - HALF_HORIZON - 1);
-    yp[k] = aim_state(extrapolate_x(tau), armor_num, bullet_speed, nullptr, &ids[k]);
+    yp[k] = aim_state(extrapolate_x(tau), armor_num, bullet_speed, nullptr, &ids[k], cur_pref);
+    cur_pref = ids[k];
+  }
+  // 确保中心点 tau=0 (k = HALF_HORIZON + 1) 与 hit_id / yaw0 严格对齐
+  constexpr int kMid = HALF_HORIZON + 1;
+  if (hit_id >= 0 && hit_id < armor_num && ids[kMid] != hit_id) {
+    int p = hit_id;
+    for (int k = kMid; k < HORIZON + 2; ++k) {
+      const double tau = DT * (k - HALF_HORIZON - 1);
+      yp[k] = aim_state(extrapolate_x(tau), armor_num, bullet_speed, nullptr, &ids[k], p);
+      p = ids[k];
+    }
   }
 
   Trajectory traj;

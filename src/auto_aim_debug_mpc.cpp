@@ -104,20 +104,20 @@ int main(int argc, char * argv[])
       auto gs = gimbal.state();
       auto plan = planner.plan(target, gs.bullet_speed);
 
-      // 真机闭环开火门控（带施密特滞回 + 20ms 防频闪）：
-      // 1) 扣除限幅后的云台稳态跟枪滞后提前量，避免误杀稳态窗口且防止切板高角速掩盖甩枪误差；
-      // 2) 开启/关闭采用 1.0x / 1.3x 滞回并容忍 20ms plan.fire 瞬时抖动，防止拨弹盘被频繁刹停；
-      // 3) 切板瞬间云台偏出 1.3x 窗口或规划轨迹偏离目标板时立即停火。
+      // 真机闭环开火门控（按实测 ~90ms 稳态跟枪滞后校准 + 17mm 弹丸物理命中包络 + 30ms 防频闪）：
+      // 1) 扣除实测 90ms 云台稳态跟枪拖尾（上限 ±0.035 rad 防切板高角速掩盖甩枪误差），消除进板前半段误拦截；
+      // 2) 开启/关闭采用 1.0x / 1.35x 施密特滞回并容忍 30ms 瞬时抖动，让 M2006 拨弹盘整板连续满速供弹；
+      // 3) 切板甩枪时云台或规划轨迹偏出窗口立即停火，保高命中率不浪费子弹。
       bool safe_fire = false;
       if (plan.control && target.has_value() && target->is_converged()) {
         const auto & x = target->ekf_x();
         const double dist = std::max(std::hypot(x[0], x[2]), 0.5);
         const double half_w = (target->armor_type == auto_aim::ArmorType::big) ? 0.115 : 0.0675;
-        const double yaw_tol_on = std::clamp(std::atan2(1.00 * half_w, dist), 0.019, 0.050);
-        const double pitch_tol_on = std::clamp(std::atan2(1.05 * 0.028, dist), 0.013, 0.034);
-        constexpr double kGimbalFollowLag = 0.045;  // s，实测云台相对 plan 的跟枪滞后
-        const double lag_comp_y = std::clamp(plan.yaw_vel * kGimbalFollowLag, -0.025, 0.025);
-        const double lag_comp_p = std::clamp(plan.pitch_vel * kGimbalFollowLag, -0.020, 0.020);
+        const double yaw_tol_on = std::clamp(std::atan2(1.15 * half_w, dist), 0.022, 0.055);
+        const double pitch_tol_on = std::clamp(std::atan2(1.25 * 0.028, dist), 0.016, 0.040);
+        constexpr double kGimbalFollowLag = 0.090;  // s，按实测云台稳态跟枪滞后(~95ms)校准
+        const double lag_comp_y = std::clamp(plan.yaw_vel * kGimbalFollowLag, -0.035, 0.035);
+        const double lag_comp_p = std::clamp(plan.pitch_vel * kGimbalFollowLag, -0.025, 0.025);
         const double expected_yaw = tools::limit_rad(plan.yaw - lag_comp_y);
         const double expected_pitch = plan.pitch - lag_comp_p;
         const double err_y = std::abs(tools::limit_rad(gs.yaw - expected_yaw));
@@ -128,8 +128,8 @@ int main(int argc, char * argv[])
         if (!was_firing) {
           safe_fire = plan.fire && (err_y < yaw_tol_on) && (err_p < pitch_tol_on);
         } else {
-          safe_fire = (plan_fire_off_ticks <= 2) && (traj_err_y < 1.30 * yaw_tol_on) &&
-                      (err_y < 1.30 * yaw_tol_on) && (err_p < 1.30 * pitch_tol_on);
+          safe_fire = (plan_fire_off_ticks <= 3) && (traj_err_y < 1.35 * yaw_tol_on) &&
+                      (err_y < 1.35 * yaw_tol_on) && (err_p < 1.35 * pitch_tol_on);
         }
       } else {
         plan_fire_off_ticks = 99;
@@ -329,6 +329,17 @@ int main(int argc, char * argv[])
         "FPS: {:.1f}  state: {}  [{}]", current_fps, tracker.state(),
         use_pure_m1 ? "Pure-M1" : "YOLO"),
       {20, 40}, {0, 255, 255});
+
+    if (!targets.empty()) {
+      const auto & ex = targets.front().ekf_x();
+      const double w_rad = ex[7];
+      const double w_rpm = w_rad * (60.0 / (2.0 * M_PI));
+      tools::draw_text(
+        img, fmt::format("w: {:+.2f} rad/s ({:+.1f} rpm)  r: {:.3f}m", w_rad, w_rpm, ex[8]),
+        {20, 80}, {0, 255, 0});
+    } else {
+      tools::draw_text(img, "w: -- rad/s", {20, 80}, {180, 180, 180});
+    }
 
     cv::resize(img, img, {}, 0.5, 0.5);  // 显示时缩小图片尺寸
     cv::imshow("reprojection", img);

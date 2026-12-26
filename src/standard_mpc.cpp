@@ -132,17 +132,17 @@ int main(int argc, char * argv[])
         auto gs = gimbal.state();
         auto plan = planner.plan(target, gs.bullet_speed);
 
-        // 真机闭环开火门控（带施密特滞回 + 20ms 防频闪，避免拨弹盘频繁刹停掉射频）
+        // 真机闭环开火门控（按实测 ~90ms 稳态跟枪滞后校准 + 17mm 弹丸物理命中包络 + 30ms 防频闪）
         bool safe_fire = false;
         if (plan.control && target.has_value() && target->is_converged()) {
           const auto & x = target->ekf_x();
           const double dist = std::max(std::hypot(x[0], x[2]), 0.5);
           const double half_w = (target->armor_type == auto_aim::ArmorType::big) ? 0.115 : 0.0675;
-          const double yaw_tol_on = std::clamp(std::atan2(1.00 * half_w, dist), 0.019, 0.050);
-          const double pitch_tol_on = std::clamp(std::atan2(1.05 * 0.028, dist), 0.013, 0.034);
-          constexpr double kGimbalFollowLag = 0.045;
-          const double lag_comp_y = std::clamp(plan.yaw_vel * kGimbalFollowLag, -0.025, 0.025);
-          const double lag_comp_p = std::clamp(plan.pitch_vel * kGimbalFollowLag, -0.020, 0.020);
+          const double yaw_tol_on = std::clamp(std::atan2(1.15 * half_w, dist), 0.022, 0.055);
+          const double pitch_tol_on = std::clamp(std::atan2(1.25 * 0.028, dist), 0.016, 0.040);
+          constexpr double kGimbalFollowLag = 0.090;
+          const double lag_comp_y = std::clamp(plan.yaw_vel * kGimbalFollowLag, -0.035, 0.035);
+          const double lag_comp_p = std::clamp(plan.pitch_vel * kGimbalFollowLag, -0.025, 0.025);
           const double expected_yaw = tools::limit_rad(plan.yaw - lag_comp_y);
           const double expected_pitch = plan.pitch - lag_comp_p;
           const double err_y = std::abs(tools::limit_rad(gs.yaw - expected_yaw));
@@ -153,8 +153,8 @@ int main(int argc, char * argv[])
           if (!was_firing) {
             safe_fire = plan.fire && (err_y < yaw_tol_on) && (err_p < pitch_tol_on);
           } else {
-            safe_fire = (plan_fire_off_ticks <= 2) && (traj_err_y < 1.30 * yaw_tol_on) &&
-                        (err_y < 1.30 * yaw_tol_on) && (err_p < 1.30 * pitch_tol_on);
+            safe_fire = (plan_fire_off_ticks <= 3) && (traj_err_y < 1.35 * yaw_tol_on) &&
+                        (err_y < 1.35 * yaw_tol_on) && (err_p < 1.35 * pitch_tol_on);
           }
         } else {
           plan_fire_off_ticks = 99;

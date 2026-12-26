@@ -66,6 +66,7 @@ private:
   double max_pitch_acc_ = 50.0;
   bool has_prev_yaw0_ = false;
   double prev_yaw0_ = 0.0;
+  int locked_plate_id_ = -1;
   mutable std::mutex debug_mtx_;
 
   TinySolver * yaw_solver_ = nullptr;
@@ -78,9 +79,10 @@ private:
 
   Eigen::Matrix<double, 2, 1> aim_state(
     const Eigen::VectorXd & x, int armor_num, double bullet_speed,
-    Eigen::Vector4d * out_xyza = nullptr, int * out_id = nullptr) const;
+    Eigen::Vector4d * out_xyza = nullptr, int * out_id = nullptr, int preferred_id = -1) const;
   Trajectory get_trajectory(
-    const Eigen::VectorXd & x0, int armor_num, double yaw0, double bullet_speed);
+    const Eigen::VectorXd & x0, int armor_num, double yaw0, double bullet_speed,
+    int hit_id = -1);
 };
 
 }  // namespace auto_aim
