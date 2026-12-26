@@ -39,6 +39,18 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
 
 std::string Tracker::state() const { return state_; }
 
+bool Tracker::predict_armor_priors(
+  std::chrono::steady_clock::time_point t, ArmorName & out_name,
+  std::vector<Eigen::Vector4d> & out_xyza) const
+{
+  if (state_ == "lost") return false;
+  Target copy = target_;
+  copy.predict(t);
+  out_name = copy.name;
+  out_xyza = copy.armor_xyza_list();
+  return !out_xyza.empty();
+}
+
 std::list<Target> Tracker::track(
   std::list<Armor> & armors, std::chrono::steady_clock::time_point t, bool use_enemy_color)
 {

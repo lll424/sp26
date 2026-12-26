@@ -106,6 +106,11 @@ struct Armor
 
   double yaw_raw = 0.0;  // rad
 
+  // 可选：由 Pure-M1 等稀疏边缘位姿解算器直接给出的相机系 6DoF 位姿（跳过灯条 PnP 与 optimize_yaw）
+  bool has_direct_pose = false;
+  Eigen::Vector3d xyz_in_camera = Eigen::Vector3d::Zero();      // 单位：m
+  Eigen::Matrix3d R_armor2camera = Eigen::Matrix3d::Identity();
+
   Armor(const Lightbar & left, const Lightbar & right);
   Armor(
     int class_id, float confidence, const cv::Rect & box, std::vector<cv::Point2f> armor_keypoints);

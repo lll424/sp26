@@ -256,6 +256,8 @@ target("auto_aim")
     set_kind("static")
     set_group("libs")
     add_deps("io", "tools", "tinympcstatic", {public = true})
+    add_includedirs("tasks/auto_aim", {public = true})
+    add_defines("TAV_WITH_OPENVINO=1", {public = true})
     add_files(
         "tasks/auto_aim/armor.cpp",
         "tasks/auto_aim/classifier.cpp",
@@ -270,6 +272,11 @@ target("auto_aim")
         "tasks/auto_aim/yolos/yolov5.cpp",
         "tasks/auto_aim/yolos/yolov8.cpp",
         "tasks/auto_aim/yolos/yolo11.cpp",
+        "tasks/auto_aim/tav_pose/gpu_accel.cpp",
+        "tasks/auto_aim/tav_pose/ov_runner.cpp",
+        "tasks/auto_aim/tav_pose/yolo_detector.cpp",
+        "tasks/auto_aim/tav_pose/pose/*.cpp",
+        "tasks/auto_aim/pure_m1_detector.cpp",
         "tasks/auto_aim/multithread/commandgener.cpp",
         "tasks/auto_aim/multithread/mt_detector.cpp",
         "tasks/auto_aim/planner/planner.cpp"

@@ -20,6 +20,8 @@ public:
 
   void set_R_gimbal2world(const Eigen::Quaterniond & q);
 
+  void set_undistorted_input(bool undistorted) { undistorted_input_ = undistorted; }
+
   void solve(Armor & armor, std::optional<double> yaw_prior = std::nullopt) const;
 
   void solve(Armor & armor, const std::vector<Eigen::Vector4d> & predicted_armors) const;
@@ -36,10 +38,13 @@ private:
   cv::Mat distort_coeffs_;
   double fx_ = 0.0, fy_ = 0.0, cx_ = 0.0, cy_ = 0.0;
   double k1_ = 0.0, k2_ = 0.0, p1_ = 0.0, p2_ = 0.0, k3_ = 0.0;
+  bool undistorted_input_ = false;
   Eigen::Matrix3d R_gimbal2imubody_;
   Eigen::Matrix3d R_camera2gimbal_;
   Eigen::Vector3d t_camera2gimbal_;
   Eigen::Matrix3d R_gimbal2world_;
+
+  void apply_direct_pose(Armor & armor) const;
 
   cv::Point2f project_point_fast(const Eigen::Vector3d & p_cam) const;
   double reprojection_error_fast(

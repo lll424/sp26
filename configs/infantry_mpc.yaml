@@ -4,6 +4,34 @@
 # 实战命令：xmake run standard_mpc configs/infantry_mpc.yaml
 enemy_color: "red"
 
+#####-----检测器选择（支持一键切换）-----#####
+# "pure_m1": IFL-Net V2-Slim (448x336) + Pure-M1 64点稀疏边缘6DoF位姿解算（适配 1/3/哨兵）
+# "yolo"   : 原版 YOLOv5 4角点 + 灯条PnP（全兵种）
+detector_type: "pure_m1"
+
+#####-----Pure-M1 检测与稀疏边缘位姿参数（detector_type: pure_m1 时生效）-----#####
+ifl_model_path: "assets/ifl_net_v2_digit_only_448x336.onnx"
+ifl_corner_model_path: "assets/roi_corner_v2_64x64.onnx"
+ifl_templates_path: "assets/templates.csv"
+ifl_det_w: 448
+ifl_det_h: 336
+ifl_conf: 0.45
+ifl_nms: 0.45
+ifl_use_gray: false
+ifl_use_joint_edge: true        # [Gray, C_wb_soft, E_joint] 联合边缘预处理
+ifl_use_undistort: true         # 缓存映射表去畸变（与 Pure-M1 针孔模型对齐）
+ifl_one_as_big: true            # 1号英雄按大装甲板解算
+ifl_color_mode: "auto"          # auto / force_enemy / red / blue
+ifl_fallback_to_enemy_color: true
+m1_gate_enable: true            # 几何三门控防误检
+m1_min_edge_frac: 0.28          # 轮廓命中率下限（远距离如漏检可放宽到 0.20~0.24）
+m1_max_edge_med_px: 2.00        # 1D 法向中位残差上限（像素）
+m1_min_phot_contrast: 4.0       # 轮廓内外灰度对比度下限（暗光/远距可放到 2.0）
+m1_prior_enable: true           # 开启 Tracker 时序先验回投 + 镜像消歧
+m1_prior_rot_penalty: 0.35
+m1_prior_trans_penalty: 0.015
+m1_fast_1d: true                # 快速 1D 原始灰度法向采样
+
 #####-----神经网络参数-----#####
 yolo_name: yolov5
 classify_model: assets/tiny_resnet.onnx

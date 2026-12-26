@@ -4,14 +4,17 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <opencv2/opencv.hpp>
 #include <thread>
+#include <yaml-cpp/yaml.h>
 
 #include "io/camera.hpp"
 #include "io/gimbal/gimbal.hpp"
 #include "tasks/auto_aim/multithread/mt_detector.hpp"
 #include "tasks/auto_aim/planner/planner.hpp"
+#include "tasks/auto_aim/pure_m1_detector.hpp"
 #include "tasks/auto_aim/solver.hpp"
 #include "tasks/auto_aim/tracker.hpp"
 #include "tools/exiter.hpp"
@@ -42,7 +45,19 @@ int main(int argc, char * argv[])
   io::Gimbal gimbal(config_path);
   io::Camera camera(config_path);
 
-  auto_aim::multithread::MultiThreadDetector detector(config_path, true);
+  auto yaml = YAML::LoadFile(config_path);
+  const std::string detector_type =
+    yaml["detector_type"] ? yaml["detector_type"].as<std::string>() : "yolo";
+  const bool use_pure_m1 = (detector_type == "pure_m1");
+
+  std::unique_ptr<auto_aim::multithread::MultiThreadDetector> yolo_detector;
+  std::unique_ptr<auto_aim::PureM1Detector> m1_detector;
+  if (use_pure_m1) {
+    m1_detector = std::make_unique<auto_aim::PureM1Detector>(config_path, true);
+  } else {
+    yolo_detector = std::make_unique<auto_aim::multithread::MultiThreadDetector>(config_path, true);
+  }
+
   auto_aim::Solver solver(config_path);
   auto_aim::Tracker tracker(config_path, solver);
   auto_aim::Planner planner(config_path);
@@ -55,10 +70,16 @@ int main(int argc, char * argv[])
     cv::Mat cap_img;
     std::chrono::steady_clock::time_point cap_t;
     while (!quit && !exiter.exit()) {
-      if (!detector.wait_for_slot()) break;
+      const bool ready =
+        use_pure_m1 ? m1_detector->wait_for_slot() : yolo_detector->wait_for_slot();
+      if (!ready) break;
       camera.read(cap_img, cap_t);
       if (quit || exiter.exit() || cap_img.empty()) break;
-      detector.push(std::move(cap_img), cap_t);
+      if (use_pure_m1) {
+        m1_detector->push(std::move(cap_img), cap_t);
+      } else {
+        yolo_detector->push(std::move(cap_img), cap_t);
+      }
     }
   });
 
@@ -168,11 +189,34 @@ int main(int argc, char * argv[])
   double current_fps = 0.0;
 
   while (!exiter.exit()) {
-    auto [img, armors, t] = detector.debug_pop();
-    if (img.empty()) break;
-    auto q = gimbal.q(t);
+    cv::Mat img;
+    std::list<auto_aim::Armor> armors;
+    std::chrono::steady_clock::time_point t;
+    Eigen::Quaterniond q;
 
-    solver.set_R_gimbal2world(q);
+    if (use_pure_m1) {
+      std::vector<tav_pose::Detection> dets;
+      if (!m1_detector->pop_detections(img, dets, t) || img.empty()) break;
+      q = gimbal.q(t);
+      solver.set_R_gimbal2world(q);
+
+      auto_aim::ArmorName prior_name = auto_aim::ArmorName::not_armor;
+      std::vector<Eigen::Vector4d> prior_xyza;
+      const bool has_prior = tracker.predict_armor_priors(t, prior_name, prior_xyza);
+      armors = m1_detector->solve_poses(
+        img, dets, solver.R_gimbal2world(),
+        has_prior ? std::optional<auto_aim::ArmorName>(prior_name) : std::nullopt,
+        has_prior ? &prior_xyza : nullptr);
+    } else {
+      auto [pop_img, pop_armors, pop_t] = yolo_detector->debug_pop();
+      if (pop_img.empty()) break;
+      img = std::move(pop_img);
+      armors = std::move(pop_armors);
+      t = pop_t;
+      q = gimbal.q(t);
+      solver.set_R_gimbal2world(q);
+    }
+
     auto targets = tracker.track(armors, t);
     if (!targets.empty())
       target_queue.push(targets.front());
@@ -186,11 +230,16 @@ int main(int argc, char * argv[])
     if (fps_elapsed >= 1.0) {
       current_fps = fps_frames / fps_elapsed;
       tools::logger()->info(
-        "[FPS] {:.1f} fps | age: {:.1f} ms | state: {}", current_fps, age_sum_ms / fps_frames,
-        tracker.state());
+        "[FPS] {:.1f} fps | age: {:.1f} ms | state: {} | det: {}", current_fps,
+        age_sum_ms / fps_frames, tracker.state(), use_pure_m1 ? "pure_m1" : "yolo");
       fps_window_start = t_now;
       fps_frames = 0;
       age_sum_ms = 0.0;
+    }
+
+    // 绘制当前帧检出的装甲板（青色框）便于核对 Pure-M1 检出与颜色
+    for (const auto & a : armors) {
+      if (a.points.size() == 4) tools::draw_points(img, a.points, {255, 255, 0});
     }
 
     if (!targets.empty()) {
@@ -211,8 +260,11 @@ int main(int argc, char * argv[])
     }
 
     tools::draw_text(
-      img, fmt::format("FPS: {:.1f}  state: {}", current_fps, tracker.state()), {20, 40},
-      {0, 255, 255});
+      img,
+      fmt::format(
+        "FPS: {:.1f}  state: {}  [{}]", current_fps, tracker.state(),
+        use_pure_m1 ? "Pure-M1" : "YOLO"),
+      {20, 40}, {0, 255, 255});
 
     cv::resize(img, img, {}, 0.5, 0.5);  // 显示时缩小图片尺寸
     cv::imshow("reprojection", img);
@@ -221,7 +273,8 @@ int main(int argc, char * argv[])
   }
 
   quit = true;
-  detector.stop();
+  if (m1_detector) m1_detector->stop();
+  if (yolo_detector) yolo_detector->stop();
   if (detect_thread.joinable()) detect_thread.join();
   if (plan_thread.joinable()) plan_thread.join();
   gimbal.send(false, false, 0, 0, 0, 0, 0, 0);

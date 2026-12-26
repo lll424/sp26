@@ -21,6 +21,11 @@ public:
 
   std::string state() const;
 
+  // 供 Pure-M1 等前端在检测前查询当前目标各装甲板的世界系预测位姿（用于时序先验与镜像消歧）
+  bool predict_armor_priors(
+    std::chrono::steady_clock::time_point t, ArmorName & out_name,
+    std::vector<Eigen::Vector4d> & out_xyza) const;
+
   std::list<Target> track(
     std::list<Armor> & armors, std::chrono::steady_clock::time_point t,
     bool use_enemy_color = true);

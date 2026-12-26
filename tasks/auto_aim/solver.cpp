@@ -52,6 +52,13 @@ Solver::Solver(const std::string & config_path) : R_gimbal2world_(Eigen::Matrix3
   p1_ = distort_coeffs_data.size() > 2 ? distort_coeffs_data[2] : 0.0;
   p2_ = distort_coeffs_data.size() > 3 ? distort_coeffs_data[3] : 0.0;
   k3_ = distort_coeffs_data.size() > 4 ? distort_coeffs_data[4] : 0.0;
+
+  // 若启用 Pure-M1 检测器并开启去畸变，重投影调试框时按无畸变针孔模型投影
+  if (
+    yaml["detector_type"] && yaml["detector_type"].as<std::string>() == "pure_m1" &&
+    (!yaml["ifl_use_undistort"] || yaml["ifl_use_undistort"].as<bool>())) {
+    undistorted_input_ = true;
+  }
 }
 
 Eigen::Matrix3d Solver::R_gimbal2world() const { return R_gimbal2world_; }
@@ -90,8 +97,26 @@ void Solver::solve_pnp(Armor & armor) const
   armor.ypd_in_world = tools::xyz2ypd(armor.xyz_in_world);
 }
 
+void Solver::apply_direct_pose(Armor & armor) const
+{
+  armor.xyz_in_gimbal = R_camera2gimbal_ * armor.xyz_in_camera + t_camera2gimbal_;
+  armor.xyz_in_world = R_gimbal2world_ * armor.xyz_in_gimbal;
+
+  const Eigen::Matrix3d R_armor2gimbal = R_camera2gimbal_ * armor.R_armor2camera;
+  const Eigen::Matrix3d R_armor2world = R_gimbal2world_ * R_armor2gimbal;
+  armor.ypr_in_gimbal = tools::eulers(R_armor2gimbal, 2, 1, 0);
+  armor.ypr_in_world = tools::eulers(R_armor2world, 2, 1, 0);
+  armor.ypd_in_world = tools::xyz2ypd(armor.xyz_in_world);
+  armor.yaw_raw = armor.ypr_in_world[0];
+}
+
 void Solver::solve(Armor & armor, std::optional<double> yaw_prior) const
 {
+  if (armor.has_direct_pose) {
+    apply_direct_pose(armor);
+    return;
+  }
+
   solve_pnp(armor);
 
   // 平衡不做yaw优化，因为pitch假设不成立
@@ -105,6 +130,11 @@ void Solver::solve(Armor & armor, std::optional<double> yaw_prior) const
 
 void Solver::solve(Armor & armor, const std::vector<Eigen::Vector4d> & predicted_armors) const
 {
+  if (armor.has_direct_pose) {
+    apply_direct_pose(armor);
+    return;
+  }
+
   solve_pnp(armor);
 
   auto is_balance = (armor.type == ArmorType::big) &&
@@ -148,6 +178,9 @@ cv::Point2f Solver::project_point_fast(const Eigen::Vector3d & p_cam) const
   const double inv_z = (std::abs(p_cam.z()) > 1e-9) ? (1.0 / p_cam.z()) : 0.0;
   const double x = p_cam.x() * inv_z;
   const double y = p_cam.y() * inv_z;
+  if (undistorted_input_) {
+    return cv::Point2f(static_cast<float>(fx_ * x + cx_), static_cast<float>(fy_ * y + cy_));
+  }
   const double x2 = x * x;
   const double y2 = y * y;
   const double xy = x * y;
