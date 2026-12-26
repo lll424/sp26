@@ -45,7 +45,7 @@ use_traditional: true
 
 #####-----迈德威视工业相机参数-----#####
 camera_name: "mindvision"
-exposure_ms: 4.0
+exposure_ms: 8.0
 gamma: 0.5
 vid_pid: "f622:d13a"
 
@@ -97,9 +97,11 @@ muzzle_height: 0.0
 fire_delay_time: 0.05
 # 开火轨迹重合容差（rad，0.020 rad ≈ 1.15°，匹配 17mm 弹丸真实物理命中包络，避免切板前后过早截断拉低射频）
 fire_thresh: 0.020
-decision_speed: 7      # rad/s
-high_speed_delay_time: 0.170  # s，按实测云台稳态跟枪滞后(~98ms)+拨弹出膛(~55ms)校准
-low_speed_delay_time: 0.160   # s
+decision_speed: 7      # rad/s，在 [0, decision_speed] 之间按 |w| 连续平滑插值动态延迟
+high_speed_delay_time: 0.115  # s，按 2/4/6 rad/s 三档实弹落点与日志拟合标定（全转速残差 <= 3.8mm）
+low_speed_delay_time: 0.100   # s
+# GM6020 库仑静摩擦/PID死区动态前馈补偿（degree，静止自动归零，跟转按运动方向平滑叠加，全转速通用）
+yaw_friction_comp_deg: 0.35
 
 # Phase 4 用 gimbal_response_test 实测云台最大角加速度后填入（留 15%~20% 余量）
 max_yaw_acc: 35

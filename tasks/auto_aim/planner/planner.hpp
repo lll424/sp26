@@ -59,9 +59,10 @@ private:
   bool force_default_bullet_speed_ = false;
   double fire_thresh_ = 0.012;
   int shoot_offset_ = 2;
-  double low_speed_delay_time_ = 0.065;
-  double high_speed_delay_time_ = 0.075;
+  double low_speed_delay_time_ = 0.100;
+  double high_speed_delay_time_ = 0.090;
   double decision_speed_ = 7.0;
+  double yaw_friction_comp_rad_ = 0.0;
   double max_yaw_acc_ = 35.0;
   double max_pitch_acc_ = 50.0;
   bool has_prev_yaw0_ = false;

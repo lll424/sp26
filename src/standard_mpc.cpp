@@ -140,7 +140,7 @@ int main(int argc, char * argv[])
           const double half_w = (target->armor_type == auto_aim::ArmorType::big) ? 0.115 : 0.0675;
           const double yaw_tol_on = std::clamp(std::atan2(1.15 * half_w, dist), 0.022, 0.055);
           const double pitch_tol_on = std::clamp(std::atan2(1.25 * 0.028, dist), 0.016, 0.040);
-          constexpr double kGimbalFollowLag = 0.090;
+          constexpr double kGimbalFollowLag = 0.055;
           const double lag_comp_y = std::clamp(plan.yaw_vel * kGimbalFollowLag, -0.035, 0.035);
           const double lag_comp_p = std::clamp(plan.pitch_vel * kGimbalFollowLag, -0.025, 0.025);
           const double expected_yaw = tools::limit_rad(plan.yaw - lag_comp_y);

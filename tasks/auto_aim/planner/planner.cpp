@@ -23,6 +23,9 @@ Planner::Planner(const std::string & config_path)
   decision_speed_ = tools::read<double>(yaml, "decision_speed");
   high_speed_delay_time_ = tools::read<double>(yaml, "high_speed_delay_time");
   low_speed_delay_time_ = tools::read<double>(yaml, "low_speed_delay_time");
+  if (yaml["yaw_friction_comp_deg"]) {
+    yaw_friction_comp_rad_ = yaml["yaw_friction_comp_deg"].as<double>() / 57.3;
+  }
   if (yaml["muzzle_height"]) muzzle_height_ = yaml["muzzle_height"].as<double>();
   if (yaml["default_bullet_speed"]) {
     default_bullet_speed_ = yaml["default_bullet_speed"].as<double>();
@@ -209,7 +212,13 @@ Plan Planner::plan_impl(const Target & target, double bullet_speed, double dt_fu
   plan.target_yaw = tools::limit_rad(traj(0, HALF_HORIZON) + yaw0);
   plan.target_pitch = traj(2, HALF_HORIZON);
 
-  plan.yaw = tools::limit_rad(sol_yaw + yaw0);
+  // 库仑静摩擦/PID死区动态前馈补偿：
+  // 静止(vel≈0)自动归零，跟转时按运动方向施加固定小角度补偿(tanh平滑)，
+  // 将"固定死区静差"与"随转速线性增长的纯时间延迟"彻底解耦，实现低/中/高全转速自适应命中中心。
+  const double fric_comp =
+    (yaw_friction_comp_rad_ > 0.0) ? (yaw_friction_comp_rad_ * std::tanh(sol_yaw_vel / 0.08)) : 0.0;
+
+  plan.yaw = tools::limit_rad(sol_yaw + yaw0 + fric_comp);
   plan.yaw_vel = sol_yaw_vel;
   plan.yaw_acc = sol_yaw_acc;
 
@@ -237,8 +246,11 @@ Plan Planner::plan(std::optional<Target> target, double bullet_speed)
     return {false};
   }
 
+  // 按目标转速 |w| 连续平滑插值动态延迟（消除在 decision_speed 处的阶跃跳变）
+  const double abs_w = std::abs(target->ekf_x()[7]);
+  const double alpha = (decision_speed_ > 1e-3) ? std::clamp(abs_w / decision_speed_, 0.0, 1.0) : 0.0;
   const double delay_time =
-    std::abs(target->ekf_x()[7]) > decision_speed_ ? high_speed_delay_time_ : low_speed_delay_time_;
+    low_speed_delay_time_ + alpha * (high_speed_delay_time_ - low_speed_delay_time_);
   const auto future =
     std::chrono::steady_clock::now() + std::chrono::microseconds(static_cast<int64_t>(delay_time * 1e6));
   const double dt_future = std::clamp(tools::delta_time(future, target->last_time()), 0.0, 0.5);
