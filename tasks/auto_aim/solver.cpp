@@ -350,6 +350,21 @@ void Solver::optimize_yaw(Armor & armor, std::optional<double> yaw_prior) const
     }
   }
 
+  // 亚度级精搜（±0.8°，步长 0.2°）：仅额外 9 次零分配投影（<0.002ms），消除 1° 整数步长阶梯量化抖动
+  {
+    const double coarse_yaw = best_yaw;
+    double fine_min_err = 1e10;
+    for (int k = -4; k <= 4; ++k) {
+      const double yaw = tools::limit_rad(coarse_yaw + k * 0.2 * CV_PI / 180.0);
+      const double err =
+        reprojection_error_fast(armor, R_world2cam, t_cam, half_w, half_h, sp, cp, yaw);
+      if (err < fine_min_err) {
+        fine_min_err = err;
+        best_yaw = yaw;
+      }
+    }
+  }
+
   armor.yaw_raw = armor.ypr_in_world[0];
   armor.ypr_in_world[0] = best_yaw;
 }

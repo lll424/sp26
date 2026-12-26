@@ -299,7 +299,7 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
       // 多半径 IMM（5 档并行子模型）：无缝覆盖 [0.13, 0.47]m 任意敌车/靶架半径。
       // 每个子模型半径仅保留 σ=2cm 微调余量（4e-4），彻底避免单板退化塌陷，
       // 见双板或切板时按先验观测似然自动收敛到真实半径，无需手动写死半径初值。
-      const std::vector<double> candidate_radii = {0.18, 0.24, 0.30, 0.36, 0.42};
+      const std::vector<double> candidate_radii = {0.18, 0.23, 0.28, 0.33, 0.39};
       Eigen::VectorXd P0_dig{{1, 9, 1, 9, 1, 9, 0.4, 25, 4e-4, 1e-4, 1e-2}};
       target_ = Target(armor, t, candidate_radii, 4, P0_dig);
     }

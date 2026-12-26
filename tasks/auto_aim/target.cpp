@@ -80,8 +80,9 @@ Eigen::Matrix4d compute_base_R(const Armor & armor)
   const double s_da = std::sin(std::min(delta_angle, CV_PI / 2.0));
 
   const double sigma_dist = 0.025 + 0.075 * s_da + 0.007 * dist * dist;
-  const double front_bump = 0.025 * std::exp(-(delta_angle * delta_angle) / 0.08);
-  const double sigma_angle = 0.045 + 0.015 * dist + 0.06 * s_da * s_da + front_bump;
+  // 增大正对小角度（|da|<25°）平面 PnP 盲区的朝向观测噪声，防止正对迟滞拖拽 w 产生每板周期性正弦震荡
+  const double front_bump = 0.14 * std::exp(-(delta_angle * delta_angle) / 0.14);
+  const double sigma_angle = 0.065 + 0.018 * dist + 0.08 * s_da * s_da + front_bump;
 
   Eigen::Matrix4d R = Eigen::Matrix4d::Zero();
   R(0, 0) = 1e-4;
@@ -399,10 +400,10 @@ void Target::predict(double dt)
     base_q_w = 0.02;
   } else {
     // 已有自适应 g_pos / g_rot 在真实机动/变速时放大过程噪声；
-    // 稳态基准压低平动与角速度噪声，防止 4m 远距单板噪声把 w 拉成 1~4 rad/s 锯齿导致红框乱飞。
-    base_q_xy = 1.5;
-    base_q_z = 0.8;
-    base_q_w = 0.35;
+    // 稳态保持平动响应的同时压低角速度过程噪声，消除匀速旋转时 w 随每块装甲板周期震荡。
+    base_q_xy = 1.2;
+    base_q_z = 0.6;
+    base_q_w = 0.08;
   }
 
   auto f = [&](const Eigen::VectorXd & x) -> Eigen::VectorXd {
