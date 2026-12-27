@@ -67,6 +67,7 @@ int main(int argc, char * argv[])
   target_queue.push(std::nullopt);
 
   std::atomic<bool> quit = false;
+  std::atomic<bool> is_center_aim = false;
   auto detect_thread = std::thread([&]() {
     cv::Mat cap_img;
     std::chrono::steady_clock::time_point cap_t;
@@ -95,6 +96,25 @@ int main(int argc, char * argv[])
     bool was_firing = false;
     int plan_fire_off_ticks = 0;
 
+    // 1Hz 火控发弹统计（自动写入 logs/YYYY-MM-DD_HH-MM-SS.log）
+    auto fire_win_t0 = std::chrono::steady_clock::now();
+    int win_ticks = 0;
+    int win_ctrl = 0;
+    int win_pfire = 0;
+    int win_sfire = 0;
+    int win_bursts = 0;
+    int win_blk_y = 0;
+    int win_blk_p = 0;
+    int win_blk_t = 0;
+    double win_err_y_sum = 0.0;
+    double win_w_sum = 0.0;
+    int win_center = 0;
+
+    long long tot_ctrl_ticks = 0;
+    long long tot_pfire_ticks = 0;
+    long long tot_sfire_ticks = 0;
+    long long tot_bursts = 0;
+
     while (!quit) {
       auto target = target_queue.front();
       if (target.has_value() &&
@@ -104,11 +124,10 @@ int main(int argc, char * argv[])
       auto gs = gimbal.state();
       auto plan = planner.plan(target, gs.bullet_speed);
 
-      // 真机闭环开火门控（按实测 ~90ms 稳态跟枪滞后校准 + 17mm 弹丸物理命中包络 + 30ms 防频闪）：
-      // 1) 扣除实测 90ms 云台稳态跟枪拖尾（上限 ±0.035 rad 防切板高角速掩盖甩枪误差），消除进板前半段误拦截；
-      // 2) 开启/关闭采用 1.0x / 1.35x 施密特滞回并容忍 30ms 瞬时抖动，让 M2006 拨弹盘整板连续满速供弹；
-      // 3) 切板甩枪时云台或规划轨迹偏出窗口立即停火，保高命中率不浪费子弹。
+      // 真机闭环开火门控（按实测云台斜率校准 + 17mm 弹丸物理命中包络 + 30ms 防频闪）
       bool safe_fire = false;
+      double cur_err_y_deg = 0.0;
+      bool blk_y = false, blk_p = false, blk_t = false;
       if (plan.control && target.has_value() && target->is_converged()) {
         const auto & x = target->ekf_x();
         const double dist = std::max(std::hypot(x[0], x[2]), 0.5);
@@ -123,18 +142,73 @@ int main(int argc, char * argv[])
         const double err_y = std::abs(tools::limit_rad(gs.yaw - expected_yaw));
         const double err_p = std::abs(gs.pitch - expected_pitch);
         const double traj_err_y = std::abs(tools::limit_rad(plan.yaw - plan.target_yaw));
+        cur_err_y_deg = err_y * 57.2957795;
 
         plan_fire_off_ticks = plan.fire ? 0 : std::min(plan_fire_off_ticks + 1, 99);
         if (!was_firing) {
           safe_fire = plan.fire && (err_y < yaw_tol_on) && (err_p < pitch_tol_on);
+          if (plan.fire && !safe_fire) {
+            blk_y = (err_y >= yaw_tol_on);
+            blk_p = (err_p >= pitch_tol_on);
+          }
         } else {
-          safe_fire = (plan_fire_off_ticks <= 3) && (traj_err_y < 1.35 * yaw_tol_on) &&
+          const bool fire_hold_ok = plan.center_aim ? plan.fire : (plan_fire_off_ticks <= 3);
+          safe_fire = fire_hold_ok && (traj_err_y < 1.35 * yaw_tol_on) &&
                       (err_y < 1.35 * yaw_tol_on) && (err_p < 1.35 * pitch_tol_on);
+          if (plan.fire && !safe_fire) {
+            blk_y = (err_y >= 1.35 * yaw_tol_on);
+            blk_p = (err_p >= 1.35 * pitch_tol_on);
+            blk_t = (traj_err_y >= 1.35 * yaw_tol_on);
+          }
         }
       } else {
         plan_fire_off_ticks = 99;
       }
+
+      if (safe_fire && !was_firing) {
+        win_bursts++;
+        tot_bursts++;
+      }
       was_firing = safe_fire;
+      is_center_aim.store(plan.center_aim, std::memory_order_relaxed);
+
+      win_ticks++;
+      if (plan.control) {
+        win_ctrl++;
+        tot_ctrl_ticks++;
+        win_err_y_sum += cur_err_y_deg;
+        if (target.has_value()) win_w_sum += target->ekf_x()[7];
+      }
+      if (plan.fire) {
+        win_pfire++;
+        tot_pfire_ticks++;
+      }
+      if (safe_fire) {
+        win_sfire++;
+        tot_sfire_ticks++;
+      }
+      if (plan.center_aim) win_center++;
+      if (blk_y) win_blk_y++;
+      if (blk_p) win_blk_p++;
+      if (blk_t) win_blk_t++;
+
+      const auto now_fire = std::chrono::steady_clock::now();
+      if (tools::delta_time(now_fire, fire_win_t0) >= 1.0) {
+        const double avg_ey = (win_ctrl > 0) ? (win_err_y_sum / win_ctrl) : 0.0;
+        const double avg_w = (win_ctrl > 0) ? (win_w_sum / win_ctrl) : 0.0;
+        const int fire_ms = win_sfire * 10;
+        const int avg_burst_ms = (win_bursts > 0) ? (fire_ms / win_bursts) : 0;
+        const double est_shots_s = (fire_ms * 0.001) * 13.5;  // 6500RPM 9槽拨弹盘理论满速 13.5发/s
+        tools::logger()->info(
+          "[FIRE] mode={} | w={:+.2f} | ctrl={}/{} | pfire={} | send_fire={} ({}ms, bursts={}, avg={}ms, est~{:.1f}发) | blk(y/p/t)={}/{}/{} | |err_y|={:.2f}deg",
+          (win_center > win_ticks / 2) ? "CENTER" : "TRACK", avg_w, win_ctrl, win_ticks, win_pfire,
+          win_sfire, fire_ms, win_bursts, avg_burst_ms, est_shots_s, win_blk_y, win_blk_p,
+          win_blk_t, avg_ey);
+        fire_win_t0 = now_fire;
+        win_ticks = win_ctrl = win_pfire = win_sfire = win_bursts = 0;
+        win_blk_y = win_blk_p = win_blk_t = win_center = 0;
+        win_err_y_sum = win_w_sum = 0.0;
+      }
 
       gimbal.send(
         plan.control, safe_fire, plan.yaw, plan.yaw_vel, plan.yaw_acc, plan.pitch, plan.pitch_vel,
@@ -164,6 +238,7 @@ int main(int argc, char * argv[])
 
       data["fire"] = safe_fire ? 1 : 0;
       data["plan_fire"] = plan.fire ? 1 : 0;
+      data["center_aim"] = plan.center_aim ? 1 : 0;
       data["fired"] = fired ? 1 : 0;
       data["bullet_speed"] = gs.bullet_speed;
 
@@ -193,6 +268,13 @@ int main(int argc, char * argv[])
       if (now > next_tick + 20ms) next_tick = now;
       std::this_thread::sleep_until(next_tick);
     }
+    tools::logger()->info(
+      "[FIRE TOTAL] ctrl={} ticks ({:.2f}s) | pfire={} ({:.1f}%) | send_fire={} ({:.2f}s, {:.1f}%) | bursts={} | avg_burst={}ms | est_shots~{:.1f}发",
+      tot_ctrl_ticks, tot_ctrl_ticks * 0.01, tot_pfire_ticks,
+      tot_ctrl_ticks > 0 ? (100.0 * tot_pfire_ticks / tot_ctrl_ticks) : 0.0, tot_sfire_ticks,
+      tot_sfire_ticks * 0.01, tot_ctrl_ticks > 0 ? (100.0 * tot_sfire_ticks / tot_ctrl_ticks) : 0.0,
+      tot_bursts, tot_bursts > 0 ? (tot_sfire_ticks * 10 / tot_bursts) : 0,
+      (tot_sfire_ticks * 0.01) * 13.5);
   });
 
   auto fps_window_start = std::chrono::steady_clock::now();
@@ -334,9 +416,13 @@ int main(int argc, char * argv[])
       const auto & ex = targets.front().ekf_x();
       const double w_rad = ex[7];
       const double w_rpm = w_rad * (60.0 / (2.0 * M_PI));
+      const bool center_on = is_center_aim.load(std::memory_order_relaxed);
       tools::draw_text(
-        img, fmt::format("w: {:+.2f} rad/s ({:+.1f} rpm)  r: {:.3f}m", w_rad, w_rpm, ex[8]),
-        {20, 80}, {0, 255, 0});
+        img,
+        fmt::format(
+          "w: {:+.2f} rad/s ({:+.1f} rpm)  r: {:.3f}m{}", w_rad, w_rpm, ex[8],
+          center_on ? "  [CENTER]" : ""),
+        {20, 80}, center_on ? cv::Scalar{0, 165, 255} : cv::Scalar{0, 255, 0});
     } else {
       tools::draw_text(img, "w: -- rad/s", {20, 80}, {180, 180, 180});
     }

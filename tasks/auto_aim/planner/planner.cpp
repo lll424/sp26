@@ -26,6 +26,12 @@ Planner::Planner(const std::string & config_path)
   if (yaml["yaw_friction_comp_deg"]) {
     yaw_friction_comp_rad_ = yaml["yaw_friction_comp_deg"].as<double>() / 57.3;
   }
+  if (yaml["center_aim_speed"]) {
+    center_aim_speed_ = yaml["center_aim_speed"].as<double>();
+  }
+  if (yaml["center_aim_fire_deg"]) {
+    center_aim_fire_rad_ = yaml["center_aim_fire_deg"].as<double>() / 57.3;
+  }
   if (yaml["muzzle_height"]) muzzle_height_ = yaml["muzzle_height"].as<double>();
   if (yaml["default_bullet_speed"]) {
     default_bullet_speed_ = yaml["default_bullet_speed"].as<double>();
@@ -34,8 +40,9 @@ Planner::Planner(const std::string & config_path)
     force_default_bullet_speed_ = yaml["force_default_bullet_speed"].as<bool>();
   }
   if (yaml["fire_delay_time"]) {
-    const double fire_delay = yaml["fire_delay_time"].as<double>();
-    shoot_offset_ = std::clamp(static_cast<int>(std::lround(fire_delay / DT)), 0, HALF_HORIZON - 1);
+    fire_delay_time_ = yaml["fire_delay_time"].as<double>();
+    shoot_offset_ =
+      std::clamp(static_cast<int>(std::lround(fire_delay_time_ / DT)), 0, HALF_HORIZON - 1);
   }
 
   setup_yaw_solver(config_path);
@@ -119,6 +126,21 @@ Plan Planner::plan_impl(const Target & target, double bullet_speed, double dt_fu
 
   const int armor_num = target.armor_num();
   if (armor_num <= 0) return {false};
+
+  // 高速自动锁中心模式迟滞切换（|w| >= center_aim_speed 进入，<= center_aim_speed - 0.8 退出）：
+  // 转速 >= 6 rad/s 时单板仅存在 <=260ms，云台来回甩枪会浪费一半窗口并反复刹停拨弹盘；
+  // 改锁旋转中心正面（跟平移不甩板），等板面转入正对扇区直接满速开火。
+  const double abs_w = std::abs(x_init[7]);
+  if (center_aim_speed_ > 0.0 && target.is_converged() && armor_num >= 2) {
+    if (!center_aim_mode_ && abs_w >= center_aim_speed_) {
+      center_aim_mode_ = true;
+    } else if (center_aim_mode_ && abs_w <= std::max(0.0, center_aim_speed_ - 0.8)) {
+      center_aim_mode_ = false;
+    }
+  } else {
+    center_aim_mode_ = false;
+  }
+
   Eigen::Vector3d xyz = Eigen::Vector3d::Zero();
   double min_dist = 1e10;
   for (int id = 0; id < armor_num; ++id) {
@@ -148,18 +170,23 @@ Plan Planner::plan_impl(const Target & target, double bullet_speed, double dt_fu
   Trajectory traj;
   try {
     Eigen::Vector4d xyza_hit = Eigen::Vector4d::Zero();
-    yaw0 = aim_state(x_hit, armor_num, bullet_speed, &xyza_hit, &hit_id, locked_plate_id_)(0);
-    // 目标大幅跳变（切车）时释放旧板锁并重选，防止旧目标的 plate_id 影响新目标
-    if (has_prev_yaw0_ && std::abs(tools::limit_rad(yaw0 - prev_yaw0_)) > 0.6) {
+    if (center_aim_mode_) {
+      yaw0 = aim_center_state(x_hit, armor_num, bullet_speed, &xyza_hit)(0);
       locked_plate_id_ = -1;
-      yaw0 = aim_state(x_hit, armor_num, bullet_speed, &xyza_hit, &hit_id, -1)(0);
+    } else {
+      yaw0 = aim_state(x_hit, armor_num, bullet_speed, &xyza_hit, &hit_id, locked_plate_id_)(0);
+      // 目标大幅跳变（切车）时释放旧板锁并重选，防止旧目标的 plate_id 影响新目标
+      if (has_prev_yaw0_ && std::abs(tools::limit_rad(yaw0 - prev_yaw0_)) > 0.6) {
+        locked_plate_id_ = -1;
+        yaw0 = aim_state(x_hit, armor_num, bullet_speed, &xyza_hit, &hit_id, -1)(0);
+      }
+      locked_plate_id_ = hit_id;
     }
-    locked_plate_id_ = hit_id;
     {
       std::lock_guard<std::mutex> lk(debug_mtx_);
       debug_xyza = xyza_hit;
     }
-    traj = get_trajectory(x_hit, armor_num, yaw0, bullet_speed, hit_id);
+    traj = get_trajectory(x_hit, armor_num, yaw0, bullet_speed, hit_id, center_aim_mode_);
   } catch (const std::exception & e) {
     tools::logger()->warn("Unsolvable target {:.2f}", bullet_speed);
     return {false};
@@ -225,12 +252,44 @@ Plan Planner::plan_impl(const Target & target, double bullet_speed, double dt_fu
   plan.pitch = sol_pitch;
   plan.pitch_vel = sol_pitch_vel;
   plan.pitch_acc = sol_pitch_acc;
+  plan.center_aim = center_aim_mode_;
 
-  plan.fire =
-    std::hypot(
-      traj(0, HALF_HORIZON + shoot_offset_) - yaw_solver_->work->x(0, HALF_HORIZON + shoot_offset_),
-      traj(2, HALF_HORIZON + shoot_offset_) -
-        pitch_solver_->work->x(0, HALF_HORIZON + shoot_offset_)) < fire_thresh_;
+  if (center_aim_mode_) {
+    // 锁中心模式：云台稳停在中心正面（无 51ms 动态甩枪滞后），
+    // 按真实出弹+飞行到达时刻 (now - last_time + fire_delay_time + fly_time) 判断板面是否正对枪口
+    const bool mpc_settled =
+      std::hypot(
+        traj(0, HALF_HORIZON) - yaw_solver_->work->x(0, HALF_HORIZON),
+        traj(2, HALF_HORIZON) - pitch_solver_->work->x(0, HALF_HORIZON)) < fire_thresh_;
+    const double img_age =
+      std::clamp(tools::delta_time(std::chrono::steady_clock::now(), target.last_time()), 0.0, 0.25);
+    const Eigen::VectorXd x_raw = target.ekf_x();
+    const Eigen::VectorXd x_imp =
+      extrapolate_x(x_raw, img_age + fire_delay_time_ + bullet_traj.fly_time);
+    const double center_yaw_imp = std::atan2(x_imp[2], x_imp[0]);
+    const double half_w = (target.armor_type == ArmorType::big) ? 0.115 : 0.0675;
+    double min_da = 1e9;
+    double matched_r = std::max(x_imp[8], 0.15);
+    for (int id = 0; id < armor_num; ++id) {
+      const double plate_yaw = tools::limit_rad(x_imp[6] + id * 2.0 * M_PI / armor_num);
+      const double da = std::abs(tools::limit_rad(plate_yaw - center_yaw_imp));
+      if (da < min_da) {
+        min_da = da;
+        const bool use_l = (armor_num == 4) && (id == 1 || id == 3);
+        matched_r = std::max(use_l ? (x_imp[8] + x_imp[9]) : x_imp[8], 0.15);
+      }
+    }
+    // 结合物理板宽(+17mm弹丸半径)与配置下限 center_aim_fire_rad_，保证高命中且给拨弹盘留足连续出弹时间
+    const double geom_fire_rad = std::atan2(1.25 * (half_w + 0.0085), matched_r);
+    const double fire_angle_tol = std::max(center_aim_fire_rad_, geom_fire_rad);
+    plan.fire = mpc_settled && (min_da <= fire_angle_tol);
+  } else {
+    plan.fire =
+      std::hypot(
+        traj(0, HALF_HORIZON + shoot_offset_) - yaw_solver_->work->x(0, HALF_HORIZON + shoot_offset_),
+        traj(2, HALF_HORIZON + shoot_offset_) -
+          pitch_solver_->work->x(0, HALF_HORIZON + shoot_offset_)) < fire_thresh_;
+  }
   return plan;
 }
 
@@ -243,6 +302,7 @@ Plan Planner::plan(std::optional<Target> target, double bullet_speed)
       has_prev_yaw0_ = false;
     }
     locked_plate_id_ = -1;
+    center_aim_mode_ = false;
     return {false};
   }
 
@@ -379,8 +439,29 @@ Eigen::Matrix<double, 2, 1> Planner::aim_state(
   return {tools::limit_rad(azim + yaw_offset_), -bullet_traj.pitch - pitch_offset_};
 }
 
+Eigen::Matrix<double, 2, 1> Planner::aim_center_state(
+  const Eigen::VectorXd & x, int armor_num, double bullet_speed, Eigen::Vector4d * out_xyza) const
+{
+  const double center_dist = std::hypot(x[0], x[2]);
+  const double center_yaw = std::atan2(x[2], x[0]);
+  const double r_avg = (armor_num == 4) ? (x[8] + 0.5 * x[9]) : x[8];
+  const double z_avg = (armor_num == 4) ? (x[4] + 0.5 * x[10]) : x[4];
+  const double face_dist = std::max(center_dist - std::clamp(r_avg, 0.05, 0.55), 0.30);
+
+  if (out_xyza != nullptr) {
+    const double fx = x[0] - r_avg * std::cos(center_yaw);
+    const double fy = x[2] - r_avg * std::sin(center_yaw);
+    *out_xyza = Eigen::Vector4d(fx, fy, z_avg, center_yaw);
+  }
+
+  auto bullet_traj = tools::Trajectory(bullet_speed, face_dist, z_avg - muzzle_height_);
+  if (bullet_traj.unsolvable) throw std::runtime_error("Unsolvable bullet trajectory!");
+  return {tools::limit_rad(center_yaw + yaw_offset_), -bullet_traj.pitch - pitch_offset_};
+}
+
 Trajectory Planner::get_trajectory(
-  const Eigen::VectorXd & x0, int armor_num, double yaw0, double bullet_speed, int hit_id)
+  const Eigen::VectorXd & x0, int armor_num, double yaw0, double bullet_speed, int hit_id,
+  bool center_aim)
 {
   auto extrapolate_x = [&](double tau) -> Eigen::VectorXd {
     Eigen::VectorXd out = x0;
@@ -390,25 +471,33 @@ Trajectory Planner::get_trajectory(
     return out;
   };
 
-  // 预采样 [-HALF_HORIZON-1 .. HALF_HORIZON] 共 HORIZON+2 点及其板号，
-  // 沿时间正向传递 2.0 cm 切板迟滞，保证整个预测窗与当前锁定板一致、无临界角闪跳，
-  // 且切板边界退回同板单边差分，杜绝切板瞬间向 MPC 注入虚假初速尖峰。
+  // 预采样 [-HALF_HORIZON-1 .. HALF_HORIZON] 共 HORIZON+2 点及其板号：
+  //   - center_aim=true：沿旋转中心正面平滑采样（跟平移不甩板，零锯齿跳变）
+  //   - center_aim=false：正向传递 2.0 cm 切板迟滞，切板边界退回同板单边差分
   std::array<Eigen::Vector2d, HORIZON + 2> yp;
   std::array<int, HORIZON + 2> ids;
-  int cur_pref = (std::abs(x0[7]) < 0.2) ? hit_id : -1;
-  for (int k = 0; k < HORIZON + 2; ++k) {
-    const double tau = DT * (k - HALF_HORIZON - 1);
-    yp[k] = aim_state(extrapolate_x(tau), armor_num, bullet_speed, nullptr, &ids[k], cur_pref);
-    cur_pref = ids[k];
-  }
-  // 确保中心点 tau=0 (k = HALF_HORIZON + 1) 与 hit_id / yaw0 严格对齐
-  constexpr int kMid = HALF_HORIZON + 1;
-  if (hit_id >= 0 && hit_id < armor_num && ids[kMid] != hit_id) {
-    int p = hit_id;
-    for (int k = kMid; k < HORIZON + 2; ++k) {
+  if (center_aim) {
+    for (int k = 0; k < HORIZON + 2; ++k) {
       const double tau = DT * (k - HALF_HORIZON - 1);
-      yp[k] = aim_state(extrapolate_x(tau), armor_num, bullet_speed, nullptr, &ids[k], p);
-      p = ids[k];
+      yp[k] = aim_center_state(extrapolate_x(tau), armor_num, bullet_speed, nullptr);
+      ids[k] = 0;
+    }
+  } else {
+    int cur_pref = (std::abs(x0[7]) < 0.2) ? hit_id : -1;
+    for (int k = 0; k < HORIZON + 2; ++k) {
+      const double tau = DT * (k - HALF_HORIZON - 1);
+      yp[k] = aim_state(extrapolate_x(tau), armor_num, bullet_speed, nullptr, &ids[k], cur_pref);
+      cur_pref = ids[k];
+    }
+    // 确保中心点 tau=0 (k = HALF_HORIZON + 1) 与 hit_id / yaw0 严格对齐
+    constexpr int kMid = HALF_HORIZON + 1;
+    if (hit_id >= 0 && hit_id < armor_num && ids[kMid] != hit_id) {
+      int p = hit_id;
+      for (int k = kMid; k < HORIZON + 2; ++k) {
+        const double tau = DT * (k - HALF_HORIZON - 1);
+        yp[k] = aim_state(extrapolate_x(tau), armor_num, bullet_speed, nullptr, &ids[k], p);
+        p = ids[k];
+      }
     }
   }
 

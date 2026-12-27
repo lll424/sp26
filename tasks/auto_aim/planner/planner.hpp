@@ -29,6 +29,7 @@ struct Plan
   float pitch;
   float pitch_vel;
   float pitch_acc;
+  bool center_aim = false;
 };
 
 class Planner
@@ -58,16 +59,20 @@ private:
   double default_bullet_speed_ = 25.0;
   bool force_default_bullet_speed_ = false;
   double fire_thresh_ = 0.012;
+  double fire_delay_time_ = 0.05;
   int shoot_offset_ = 2;
   double low_speed_delay_time_ = 0.100;
   double high_speed_delay_time_ = 0.090;
   double decision_speed_ = 7.0;
+  double center_aim_speed_ = 6.0;
+  double center_aim_fire_rad_ = 24.0 / 57.3;
   double yaw_friction_comp_rad_ = 0.0;
   double max_yaw_acc_ = 35.0;
   double max_pitch_acc_ = 50.0;
   bool has_prev_yaw0_ = false;
   double prev_yaw0_ = 0.0;
   int locked_plate_id_ = -1;
+  bool center_aim_mode_ = false;
   mutable std::mutex debug_mtx_;
 
   TinySolver * yaw_solver_ = nullptr;
@@ -81,9 +86,12 @@ private:
   Eigen::Matrix<double, 2, 1> aim_state(
     const Eigen::VectorXd & x, int armor_num, double bullet_speed,
     Eigen::Vector4d * out_xyza = nullptr, int * out_id = nullptr, int preferred_id = -1) const;
+  Eigen::Matrix<double, 2, 1> aim_center_state(
+    const Eigen::VectorXd & x, int armor_num, double bullet_speed,
+    Eigen::Vector4d * out_xyza = nullptr) const;
   Trajectory get_trajectory(
     const Eigen::VectorXd & x0, int armor_num, double yaw0, double bullet_speed,
-    int hit_id = -1);
+    int hit_id = -1, bool center_aim = false);
 };
 
 }  // namespace auto_aim

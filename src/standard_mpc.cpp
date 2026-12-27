@@ -153,7 +153,8 @@ int main(int argc, char * argv[])
           if (!was_firing) {
             safe_fire = plan.fire && (err_y < yaw_tol_on) && (err_p < pitch_tol_on);
           } else {
-            safe_fire = (plan_fire_off_ticks <= 3) && (traj_err_y < 1.35 * yaw_tol_on) &&
+            const bool fire_hold_ok = plan.center_aim ? plan.fire : (plan_fire_off_ticks <= 3);
+            safe_fire = fire_hold_ok && (traj_err_y < 1.35 * yaw_tol_on) &&
                         (err_y < 1.35 * yaw_tol_on) && (err_p < 1.35 * pitch_tol_on);
           }
         } else {
