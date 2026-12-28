@@ -45,7 +45,9 @@ use_traditional: true
 
 #####-----迈德威视工业相机参数-----#####
 camera_name: "mindvision"
-exposure_ms: 8.0
+exposure_ms: 5.0        # 短曝光防 5~11 rad/s 拖影并解锁 100+ FPS（画面暗请调高 analog_gain，勿拉高曝光）
+analog_gain: 4.0        # 模拟增益倍数（如 2.0~8.0，0 表示保持相机默认）
+frame_speed: 2          # 读出速度档位（0=低速, 1=普通, 2=高速，自动钳位到相机最高档）
 gamma: 0.5
 vid_pid: "f622:d13a"
 
@@ -87,19 +89,21 @@ force_default_bullet_speed: false
 imu_time_offset_ms: 6.5
 
 #####-----planner参数（TinyMPC）-----#####
-yaw_offset: 0.0        # degree，实弹标定
-pitch_offset: 0.0      # degree，实弹标定
+yaw_offset: 0.7        # degree，实弹标定（正值往左移，修正 1.8m 静止偏右 ~2cm）
+pitch_offset: 0.0      # degree，实弹标定（负值压低枪口，正值抬高枪口）
 # 枪口相对云台坐标原点(IMU/旋转中心)的竖直偏移（m），枪口偏高为正。
 # 注意：填了 t_camera2gimbal[2]=-0.084 后，坐标原点已自动移到 IMU/云台中心（不再是相机中心），
 # 原先枪口比相机高 70mm、相机比 IMU 低 84mm -> 枪口相对 IMU 约 -0.014m（先设为 0.0，避免重复扣除 84mm）。
 muzzle_height: 0.0
-# 拨弹延迟提前量（s），对应电控收到开火指令到子弹飞出枪口的时间（提前 50ms 预起转拨弹盘，进板即出弹、切板前提前停火不空弹）
-fire_delay_time: 0.05
+# 拨弹/发弹延迟提前收火量（s），匹配电控 15000RPM(25Hz) 约 35~45ms 停火到出膛延迟，避免切板尾弹飞空
+fire_delay_time: 0.04
+# 进板提前枪预起转量（s，须 <= fire_delay_time，0.0 表示关闭）：15000RPM 半格仅 ~20ms，收紧到 10ms 防首弹偏边
+fire_pre_time: 0.01
 # 开火轨迹重合容差（rad，0.020 rad ≈ 1.15°，匹配 17mm 弹丸真实物理命中包络，避免切板前后过早截断拉低射频）
 fire_thresh: 0.020
 decision_speed: 7      # rad/s，在 [0, decision_speed] 之间按 |w| 连续平滑插值动态延迟
-high_speed_delay_time: 0.115  # s，按 2/4/6 rad/s 三档实弹落点与日志拟合标定（全转速残差 <= 3.8mm）
-low_speed_delay_time: 0.100   # s
+high_speed_delay_time: 0.075  # s，近中距实弹校准（原 0.115 偏大导致 1.8m 高速超前）
+low_speed_delay_time: 0.080   # s
 # GM6020 库仑静摩擦/PID死区动态前馈补偿（degree，静止自动归零，跟转按运动方向平滑叠加，全转速通用）
 yaw_friction_comp_deg: 0.35
 # 高速自动锁中心模式阈值（rad/s）：|w| >= 6.0 进入锁中心守口打法，<= 5.2 退回跟板（0 表示关闭）
@@ -108,7 +112,7 @@ center_aim_speed: 0
 center_aim_fire_deg: 24.0
 
 # Phase 4 用 gimbal_response_test 实测云台最大角加速度后填入（留 15%~20% 余量）
-max_yaw_acc: 35
+max_yaw_acc: 29
 Q_yaw: [9e6, 0]
 R_yaw: [1]
 

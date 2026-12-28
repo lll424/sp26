@@ -378,20 +378,24 @@ void Target::predict(double dt)
     return;
   }
 
+  // 地面目标竖直速度加入指数阻尼（OU 过程 τ=0.10s），彻底消除相机轻微 roll 倾角或高低板切换诱发的虚假 vz 过冲
+  const double vz_decay = std::exp(-dt / 0.10);
+  const double z_vz_dt = 0.10 * (1.0 - vz_decay);
+
   // 状态转移矩阵
   // clang-format off
   Eigen::MatrixXd F{
-    {1, dt,  0,  0,  0,  0,  0,  0,  0,  0,  0},
-    {0,  1,  0,  0,  0,  0,  0,  0,  0,  0,  0},
-    {0,  0,  1, dt,  0,  0,  0,  0,  0,  0,  0},
-    {0,  0,  0,  1,  0,  0,  0,  0,  0,  0,  0},
-    {0,  0,  0,  0,  1, dt,  0,  0,  0,  0,  0},
-    {0,  0,  0,  0,  0,  1,  0,  0,  0,  0,  0},
-    {0,  0,  0,  0,  0,  0,  1, dt,  0,  0,  0},
-    {0,  0,  0,  0,  0,  0,  0,  1,  0,  0,  0},
-    {0,  0,  0,  0,  0,  0,  0,  0,  1,  0,  0},
-    {0,  0,  0,  0,  0,  0,  0,  0,  0,  1,  0},
-    {0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  1}
+    {1, dt,  0,  0,  0,       0,  0,  0,  0,  0,  0},
+    {0,  1,  0,  0,  0,       0,  0,  0,  0,  0,  0},
+    {0,  0,  1, dt,  0,       0,  0,  0,  0,  0,  0},
+    {0,  0,  0,  1,  0,       0,  0,  0,  0,  0,  0},
+    {0,  0,  0,  0,  1, z_vz_dt,  0,  0,  0,  0,  0},
+    {0,  0,  0,  0,  0, vz_decay, 0,  0,  0,  0,  0},
+    {0,  0,  0,  0,  0,       0,  1, dt,  0,  0,  0},
+    {0,  0,  0,  0,  0,       0,  0,  1,  0,  0,  0},
+    {0,  0,  0,  0,  0,       0,  0,  0,  1,  0,  0},
+    {0,  0,  0,  0,  0,       0,  0,  0,  0,  1,  0},
+    {0,  0,  0,  0,  0,       0,  0,  0,  0,  0,  1}
   };
   // clang-format on
 
@@ -400,13 +404,13 @@ void Target::predict(double dt)
   const bool fixed_kinematics = (name == ArmorName::outpost || name == ArmorName::base);
   if (name == ArmorName::outpost) {
     base_q_xy = 0.2;
-    base_q_z = 0.05;
+    base_q_z = 0.01;
     base_q_w = 0.02;
   } else {
     // 已有自适应 g_pos / g_rot 在真实机动/变速时放大过程噪声；
-    // 稳态保持平动响应的同时压低角速度与竖直过程噪声，消除匀速旋转时 w 震荡及板间微高差诱发的虚假 vz 下坠。
+    // 压低竖直过程噪声 base_q_z=0.004 配合 vz 指数阻尼，消除切板时的虚假 vz 过冲与绿框上下跳变。
     base_q_xy = 1.2;
-    base_q_z = 0.04;
+    base_q_z = 0.004;
     base_q_w = 0.08;
   }
 
@@ -512,7 +516,7 @@ bool Target::update_single_model_batch(
   const std::array<double, 2> & shared_yaw_scales, int max_m_vis, bool lock_this_model,
   double & log_likelihood)
 {
-  constexpr double kRadiusHalfSpan = 0.05;  // 每个子模型守住各自半径档位 ±5cm，防止塌陷重叠
+  constexpr double kRadiusHalfSpan = 0.026;  // 5档间隔 5cm，±2.6cm 无缝衔接且不重叠，防止相邻模型抢占同一半径稀释权重
   const Eigen::VectorXd x_prior = model.ekf.x;
 
   // 1. 解析当前子模型匹配的 1 板或 2 板，并执行关联门控
@@ -647,19 +651,27 @@ bool Target::update_single_model_batch(
     }
   }
 
-  // 6. 软几何增益阻尼 gamma_g（保护刚体几何 r, l, h）：
-  //   - 单板未切板前：gamma_g = 0（每个 IMM 半径档位坚守自身假设，杜绝单板塌陷）；
-  //   - 双板同现且新息干净：gamma_g = 1（几何强可观，快速锁定真实 r/l/h）；
-  //   - 单板大斜角 (>56°) / 朝向翻支 / 强机动高新息：gamma_g 冻结或压低，防止机动污染半径。
+  // 6. 分通道刚体几何增益阻尼（水平 r/l 与竖直 h 解耦）：
+  //   - 提前判定当前帧是否已切板或双板同现（不再等到更新后才置位 jumped，确保切到另一对板首帧即可学习 l/h）；
+  //   - 竖直高差 h 与水平半径退化解正交：切板/双板且非大斜角时直接放行 h 学习（不受 9.49 窄 NIS 冻结），
+  //     彻底消除"切高低板首帧冻结 h → 误差硬塞进 z → 来回乒乓修正"的死循环；
+  //   - 水平 (r, l) 在双板/切板时放宽至 2.5*chi2_95，兼顾未知矩形车体的长短轴差收敛与防野值保护。
+  const bool has_switch_or_dual =
+    model.jumped || (m_vis >= 2) || (used_ids[primary_plate] != 0);
   const double chi2_95 = (m_vis == 2) ? kChi2_8_95 : kChi2_4_95;
+  const double geom_nis_limit = 2.5 * chi2_95;
   double gamma_g = 0.0;
+  double gamma_h = 0.0;
   if (!lock_this_model) {
+    if (has_switch_or_dual && max_da < kMaxGeomDaRad && nis_eval < 40.0) {
+      gamma_h = 1.0;
+    }
     if (m_vis >= 2) {
-      gamma_g = (max_da < kMaxGeomDaRad && nis_eval < chi2_95) ? 1.0 : 0.0;
-    } else if (model.jumped) {
-      if (max_da < kMaxGeomDaRad && nis_eval < chi2_95 && !any_yaw_hardened) {
+      gamma_g = (max_da < kMaxGeomDaRad && nis_eval < geom_nis_limit) ? 1.0 : 0.0;
+    } else if (has_switch_or_dual) {
+      if (max_da < kMaxGeomDaRad && nis_eval < geom_nis_limit && !any_yaw_hardened) {
         const double maneuver = std::max(model.g_pos, model.g_rot);
-        gamma_g = (maneuver > 1.2) ? std::clamp(1.0 / (maneuver * maneuver), 0.1, 1.0) : 1.0;
+        gamma_g = (maneuver > 1.2) ? std::clamp(1.0 / (maneuver * maneuver), 0.25, 1.0) : 1.0;
       }
     }
   }
@@ -678,7 +690,7 @@ bool Target::update_single_model_batch(
   const double hard_nis_gate =
     (model.update_count >= 5 && !soft_recover) ? ((m_vis == 2) ? 180.0 : 120.0) : 0.0;
 
-  model.ekf.update(z, H, R_eff, h_fn, z_sub_fn, hard_nis_gate, gamma_g, &R_yaw);
+  model.ekf.update(z, H, R_eff, h_fn, z_sub_fn, hard_nis_gate, gamma_g, &R_yaw, gamma_h);
 
   if (model.ekf.last_update_rejected) {
     model.reject_streak++;
@@ -690,10 +702,11 @@ bool Target::update_single_model_batch(
     update_adaptive_q(e_pos, e_rot, model.g_pos, model.g_rot);
   }
 
-  // 半径与长短轴差软护栏：
+  // 半径、长短轴差与高低板差物理软护栏：
   //   - r 限制在各自半径档位 ±5cm 内，保证 5 档网格完整覆盖 [0.13, 0.47]m；
-  //   - 长短轴差 |l| 限制在 ±2.5cm，防止远距(4m+)单目深度噪声把圆形靶拉成长短轴不对称矩形造成切板双跳。
-  constexpr double kMaxAxisDiff = 0.025;
+  //   - 长短轴差 |l| 放宽至 ±10cm、高低板差 |h| 放宽至 ±15cm，通用适配任意未知矩形/高低板敌车。
+  constexpr double kMaxAxisDiff = 0.10;
+  constexpr double kMaxHeightDiff = 0.15;
   if (lock_this_model) {
     model.ekf.x[8] = locked_r_;
     model.ekf.x[9] = locked_l_;
@@ -705,7 +718,7 @@ bool Target::update_single_model_batch(
     model.ekf.x[9] = std::clamp(model.ekf.x[9], -kMaxAxisDiff, kMaxAxisDiff);
     const double r2 = std::clamp(model.ekf.x[8] + model.ekf.x[9], 0.12, 0.52);
     model.ekf.x[9] = r2 - model.ekf.x[8];
-    model.ekf.x[10] = std::clamp(model.ekf.x[10], -0.05, 0.05);
+    model.ekf.x[10] = std::clamp(model.ekf.x[10], -kMaxHeightDiff, kMaxHeightDiff);
   }
 
   if (!is_state_valid(model.ekf.x)) {
@@ -1014,13 +1027,18 @@ bool Target::update_batch(const std::vector<Armor> & armors)
       models_[best_model_idx_].weight > 0.85) {
       const double cur_r = ekf_.x[8];
       const double cur_r2 = ekf_.x[8] + ekf_.x[9];
+      const double cur_h = ekf_.x[10];
       if (r_stable_count_ == 0) {
         r_anchor_ = cur_r;
         r2_anchor_ = cur_r2;
+        h_anchor_ = cur_h;
         r_stable_count_ = 1;
-      } else if (std::abs(cur_r - r_anchor_) < 0.015 && std::abs(cur_r2 - r2_anchor_) < 0.015) {
+      } else if (
+        std::abs(cur_r - r_anchor_) < 0.015 && std::abs(cur_r2 - r2_anchor_) < 0.015 &&
+        std::abs(cur_h - h_anchor_) < 0.010) {
         r_anchor_ += 0.05 * (cur_r - r_anchor_);
         r2_anchor_ += 0.05 * (cur_r2 - r2_anchor_);
+        h_anchor_ += 0.05 * (cur_h - h_anchor_);
         r_stable_count_++;
         if (r_stable_count_ >= 60) {
           r_locked_ = true;
@@ -1036,6 +1054,7 @@ bool Target::update_batch(const std::vector<Armor> & armors)
       } else {
         r_anchor_ = cur_r;
         r2_anchor_ = cur_r2;
+        h_anchor_ = cur_h;
         r_stable_count_ = 0;
       }
     } else {
@@ -1140,12 +1159,19 @@ bool Target::update_batch(const std::vector<Armor> & armors)
   }
 
   const bool fixed_geom = (name == ArmorName::outpost || name == ArmorName::base || armor_num_ == 1);
+  const bool has_switch_or_dual = jumped || (m_vis >= 2) || (used_ids[primary_plate] != 0);
   const double chi2_95 = (m_vis == 2) ? kChi2_8_95 : kChi2_4_95;
+  const double geom_nis_limit = 2.5 * chi2_95;
   double gamma_g = fixed_geom ? 0.0 : 1.0;
+  double gamma_h = 0.0;
   if (!fixed_geom) {
+    if (has_switch_or_dual && max_da < kMaxGeomDaRad && nis_eval < 40.0) {
+      gamma_h = 1.0;
+    }
     if (m_vis >= 2) {
-      gamma_g = (max_da < kMaxGeomDaRad && nis_eval < chi2_95) ? 1.0 : 0.0;
-    } else if (!jumped || max_da >= kMaxGeomDaRad || nis_eval >= chi2_95 || any_yaw_hardened) {
+      gamma_g = (max_da < kMaxGeomDaRad && nis_eval < geom_nis_limit) ? 1.0 : 0.0;
+    } else if (!has_switch_or_dual || max_da >= kMaxGeomDaRad || nis_eval >= geom_nis_limit ||
+               any_yaw_hardened) {
       gamma_g = 0.0;
     }
   }
@@ -1159,13 +1185,18 @@ bool Target::update_batch(const std::vector<Armor> & armors)
   const bool soft_recover = (single_reject_streak_ >= 1);
   const double hard_nis_gate =
     (update_count_ >= 5 && !soft_recover) ? ((m_vis == 2) ? 180.0 : 120.0) : 0.0;
-  ekf_.update(z, H, R_eff, h_fn, z_sub_fn, hard_nis_gate, gamma_g, &R_yaw);
+  ekf_.update(z, H, R_eff, h_fn, z_sub_fn, hard_nis_gate, gamma_g, &R_yaw, gamma_h);
 
   if (ekf_.last_update_rejected) {
     single_reject_streak_++;
     return false;
   }
   single_reject_streak_ = 0;
+
+  if (!fixed_geom) {
+    ekf_.x[9] = std::clamp(ekf_.x[9], -0.10, 0.10);
+    ekf_.x[10] = std::clamp(ekf_.x[10], -0.15, 0.15);
+  }
 
   if (name != ArmorName::outpost && name != ArmorName::base && update_count_ >= 3) {
     update_adaptive_q(e_pos, e_rot, g_pos_, g_rot_);

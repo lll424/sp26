@@ -30,6 +30,7 @@ struct Plan
   float pitch_vel;
   float pitch_acc;
   bool center_aim = false;
+  float fire_traj_err_yaw = 0.0f;
 };
 
 class Planner
@@ -61,6 +62,8 @@ private:
   double fire_thresh_ = 0.012;
   double fire_delay_time_ = 0.05;
   int shoot_offset_ = 2;
+  double fire_pre_time_ = 0.0;
+  int pre_offset_ = 0;
   double low_speed_delay_time_ = 0.100;
   double high_speed_delay_time_ = 0.090;
   double decision_speed_ = 7.0;

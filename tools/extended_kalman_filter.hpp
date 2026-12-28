@@ -38,7 +38,7 @@ public:
     std::function<Eigen::VectorXd(const Eigen::VectorXd &, const Eigen::VectorXd &)> z_subtract =
       [](const Eigen::VectorXd & a, const Eigen::VectorXd & b) { return a - b; },
     double nis_gate = 0.0, double geom_gamma = 1.0,
-    const Eigen::MatrixXd * R_nis = nullptr);
+    const Eigen::MatrixXd * R_nis = nullptr, double height_gamma = -1.0);
 
   std::map<std::string, double> data;  //卡方检验数据
   std::deque<int> recent_nis_failures{0};

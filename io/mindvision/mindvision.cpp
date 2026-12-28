@@ -2,6 +2,8 @@
 
 #include <libusb-1.0/libusb.h>
 
+#include <algorithm>
+#include <cmath>
 #include <stdexcept>
 
 #include "tools/logger.hpp"
@@ -10,9 +12,13 @@ using namespace std::chrono_literals;
 
 namespace io
 {
-MindVision::MindVision(double exposure_ms, double gamma, const std::string & vid_pid)
+MindVision::MindVision(
+  double exposure_ms, double gamma, const std::string & vid_pid, double analog_gain,
+  int frame_speed)
 : exposure_ms_(exposure_ms),
   gamma_(gamma),
+  analog_gain_(analog_gain),
+  frame_speed_(frame_speed),
   handle_(-1),
   quit_(false),
   ok_(false),
@@ -91,10 +97,20 @@ void MindVision::open()
 
   CameraSetAeState(handle_, FALSE);                        // 关闭自动曝光
   CameraSetExposureTime(handle_, exposure_ms_ * 1e3);      // 设置曝光
+  if (analog_gain_ > 0.0 && camera_capbility.sExposeDesc.fAnalogGainStep > 1e-6f) {
+    const int raw_gain = static_cast<int>(
+      std::lround(analog_gain_ / static_cast<double>(camera_capbility.sExposeDesc.fAnalogGainStep)));
+    const int clamped_gain = std::clamp(
+      raw_gain, static_cast<int>(camera_capbility.sExposeDesc.uiAnalogGainMin),
+      static_cast<int>(camera_capbility.sExposeDesc.uiAnalogGainMax));
+    CameraSetAnalogGain(handle_, clamped_gain);
+  }
   CameraSetGamma(handle_, gamma_ * 1e2);                   // 设置伽马
   CameraSetIspOutFormat(handle_, CAMERA_MEDIA_TYPE_BGR8);  // 设置输出格式为BGR
   CameraSetTriggerMode(handle_, 0);                        // 设置为连续采集模式
-  CameraSetFrameSpeed(handle_, 1);                         // 设置为低帧率模式
+  const int max_speed_idx = std::max(0, camera_capbility.iFrameSpeedDesc - 1);
+  const int speed_idx = std::clamp(frame_speed_, 0, max_speed_idx);
+  CameraSetFrameSpeed(handle_, speed_idx);                 // 设置帧率读出模式（越高读出越快）
 
   CameraPlay(handle_);
 
@@ -132,7 +148,13 @@ void MindVision::open()
     }
   }};
 
-  tools::logger()->info("Mindvision opened.");
+  INT actual_gain_raw = 0;
+  CameraGetAnalogGain(handle_, &actual_gain_raw);
+  const double actual_gain_x =
+    actual_gain_raw * static_cast<double>(camera_capbility.sExposeDesc.fAnalogGainStep);
+  tools::logger()->info(
+    "Mindvision opened. (exp={:.2f}ms, gain={:.2f}x, frame_speed={}/{})", exposure_ms_,
+    actual_gain_x, speed_idx, max_speed_idx);
 }
 
 void MindVision::try_open()

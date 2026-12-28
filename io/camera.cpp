@@ -17,7 +17,9 @@ Camera::Camera(const std::string & config_path)
   if (camera_name == "mindvision") {
     auto gamma = tools::read<double>(yaml, "gamma");
     auto vid_pid = tools::read<std::string>(yaml, "vid_pid");
-    camera_ = std::make_unique<MindVision>(exposure_ms, gamma, vid_pid);
+    const double analog_gain = yaml["analog_gain"] ? yaml["analog_gain"].as<double>() : 0.0;
+    const int frame_speed = yaml["frame_speed"] ? yaml["frame_speed"].as<int>() : 1;
+    camera_ = std::make_unique<MindVision>(exposure_ms, gamma, vid_pid, analog_gain, frame_speed);
   }
 
   else if (camera_name == "hikrobot") {

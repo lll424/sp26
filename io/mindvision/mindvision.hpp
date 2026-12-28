@@ -15,7 +15,9 @@ namespace io
 class MindVision : public CameraBase
 {
 public:
-  MindVision(double exposure_ms, double gamma, const std::string & vid_pid);
+  MindVision(
+    double exposure_ms, double gamma, const std::string & vid_pid, double analog_gain = 0.0,
+    int frame_speed = 1);
   ~MindVision() override;
   void read(cv::Mat & img, std::chrono::steady_clock::time_point & timestamp) override;
   void stop() override;
@@ -27,7 +29,8 @@ private:
     std::chrono::steady_clock::time_point timestamp;
   };
 
-  double exposure_ms_, gamma_;
+  double exposure_ms_, gamma_, analog_gain_;
+  int frame_speed_;
   CameraHandle handle_;
   int height_, width_;
   std::atomic<bool> quit_{false}, ok_{false};

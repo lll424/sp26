@@ -44,6 +44,11 @@ Planner::Planner(const std::string & config_path)
     shoot_offset_ =
       std::clamp(static_cast<int>(std::lround(fire_delay_time_ / DT)), 0, HALF_HORIZON - 1);
   }
+  if (yaml["fire_pre_time"]) {
+    fire_pre_time_ = std::max(0.0, yaml["fire_pre_time"].as<double>());
+    pre_offset_ =
+      std::clamp(static_cast<int>(std::lround(fire_pre_time_ / DT)), 0, shoot_offset_);
+  }
 
   setup_yaw_solver(config_path);
   setup_pitch_solver(config_path);
@@ -283,12 +288,30 @@ Plan Planner::plan_impl(const Target & target, double bullet_speed, double dt_fu
     const double geom_fire_rad = std::atan2(1.25 * (half_w + 0.0085), matched_r);
     const double fire_angle_tol = std::max(center_aim_fire_rad_, geom_fire_rad);
     plan.fire = mpc_settled && (min_da <= fire_angle_tol);
+    plan.fire_traj_err_yaw =
+      static_cast<float>(std::abs(traj(0, HALF_HORIZON) - yaw_solver_->work->x(0, HALF_HORIZON)));
   } else {
-    plan.fire =
-      std::hypot(
-        traj(0, HALF_HORIZON + shoot_offset_) - yaw_solver_->work->x(0, HALF_HORIZON + shoot_offset_),
-        traj(2, HALF_HORIZON + shoot_offset_) -
-          pitch_solver_->work->x(0, HALF_HORIZON + shoot_offset_)) < fire_thresh_;
+    // 距离自适应开火容差 + 进板提前枪预起转：
+    //   - 收尾端仍检查到 HALF_HORIZON + shoot_offset_，保持切板前提前 fire_delay_time 停火不飞尾弹；
+    //   - 进板端从 HALF_HORIZON + pre_offset_ 开始检查，离落稳仅剩 fire_pre_time 时提前发开火预起转拨弹盘。
+    const double half_w = (target.armor_type == ArmorType::big) ? 0.115 : 0.0675;
+    const double max_fire_thresh = (target.armor_type == ArmorType::big) ? 0.085 : 0.070;
+    const double eff_fire_thresh = std::clamp(
+      std::atan2(0.85 * half_w, std::max(min_dist, 0.45)), fire_thresh_, max_fire_thresh);
+    bool fire_ok = true;
+    for (int k = HALF_HORIZON + pre_offset_; k <= HALF_HORIZON + shoot_offset_; ++k) {
+      if (
+        std::hypot(
+          traj(0, k) - yaw_solver_->work->x(0, k),
+          traj(2, k) - pitch_solver_->work->x(0, k)) >= eff_fire_thresh) {
+        fire_ok = false;
+        break;
+      }
+    }
+    plan.fire = fire_ok;
+    const int k_entry = HALF_HORIZON + pre_offset_;
+    plan.fire_traj_err_yaw =
+      static_cast<float>(std::abs(traj(0, k_entry) - yaw_solver_->work->x(0, k_entry)));
   }
   return plan;
 }

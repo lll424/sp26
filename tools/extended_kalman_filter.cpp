@@ -59,7 +59,7 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   const Eigen::VectorXd & z, const Eigen::MatrixXd & H, const Eigen::MatrixXd & R,
   std::function<Eigen::VectorXd(const Eigen::VectorXd &)> h,
   std::function<Eigen::VectorXd(const Eigen::VectorXd &, const Eigen::VectorXd &)> z_subtract,
-  double nis_gate, double geom_gamma, const Eigen::MatrixXd * R_nis)
+  double nis_gate, double geom_gamma, const Eigen::MatrixXd * R_nis, double height_gamma)
 {
   Eigen::VectorXd x_prior = x;
   Eigen::MatrixXd S_pred = H * P * H.transpose();
@@ -148,11 +148,18 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   }
   last_update_rejected = false;
 
-  // 刚体几何软阻尼：仅缩放最后 3 维（r, l, h）的卡尔曼增益，
-  // 配合 Joseph 形式协方差更新可严格保持 P 的对称半正定性
-  if (geom_gamma < 1.0 && K.rows() >= 11) {
-    const double g = std::clamp(geom_gamma, 0.0, 1.0);
-    K.bottomRows(3) *= g;
+  // 刚体几何软阻尼：水平半径/长短轴 (r, l) 与竖直高差 h 独立缩放，
+  // 避免水平门控误冻结正交的竖直高差 h 学习；配合 Joseph 形式协方差更新严格保持 P 对称半正定
+  if (K.rows() >= 11) {
+    const double g_rl = std::clamp(geom_gamma, 0.0, 1.0);
+    const double g_h = std::clamp((height_gamma >= 0.0) ? height_gamma : geom_gamma, 0.0, 1.0);
+    if (g_rl < 1.0) {
+      K.row(8) *= g_rl;
+      K.row(9) *= g_rl;
+    }
+    if (g_h < 1.0) {
+      K.row(10) *= g_h;
+    }
   }
 
   Eigen::VectorXd dx = K * residual_prior;

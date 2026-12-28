@@ -120,7 +120,9 @@ int main(int argc, char * argv[])
     auto next_tick = std::chrono::steady_clock::now();
 
     bool was_firing = false;
-    int plan_fire_off_ticks = 0;
+    int err_y_bad_ticks = 0;
+    double filt_lag_comp_y = 0.0;
+    double filt_lag_comp_p = 0.0;
 
     while (!quit) {
       if (!target_queue.empty() && gimbal.mode() == io::GimbalMode::AUTO_AIM) {
@@ -132,33 +134,48 @@ int main(int argc, char * argv[])
         auto gs = gimbal.state();
         auto plan = planner.plan(target, gs.bullet_speed);
 
-        // 真机闭环开火门控（按实测 ~90ms 稳态跟枪滞后校准 + 17mm 弹丸物理命中包络 + 30ms 防频闪）
+        // 真机闭环开火门控（按实测 32ms*vel+0.50° 云台滞后模型 + 进门轨迹检查 + 20ms err_y 防频闪）
         bool safe_fire = false;
         if (plan.control && target.has_value() && target->is_converged()) {
           const auto & x = target->ekf_x();
           const double dist = std::max(std::hypot(x[0], x[2]), 0.5);
+          const double face_dist = std::max(dist - std::clamp(x[8], 0.15, 0.45), 0.45);
           const double half_w = (target->armor_type == auto_aim::ArmorType::big) ? 0.115 : 0.0675;
-          const double yaw_tol_on = std::clamp(std::atan2(1.15 * half_w, dist), 0.022, 0.055);
-          const double pitch_tol_on = std::clamp(std::atan2(1.25 * 0.028, dist), 0.016, 0.040);
-          constexpr double kGimbalFollowLag = 0.055;
-          const double lag_comp_y = std::clamp(plan.yaw_vel * kGimbalFollowLag, -0.035, 0.035);
-          const double lag_comp_p = std::clamp(plan.pitch_vel * kGimbalFollowLag, -0.025, 0.025);
-          const double expected_yaw = tools::limit_rad(plan.yaw - lag_comp_y);
-          const double expected_pitch = plan.pitch - lag_comp_p;
+          const double max_yaw_tol = (target->armor_type == auto_aim::ArmorType::big) ? 0.140 : 0.110;
+          const double yaw_tol_on = std::clamp(std::atan2(1.05 * half_w, face_dist), 0.022, max_yaw_tol);
+          const double pitch_tol_on = std::clamp(std::atan2(1.25 * 0.028, face_dist), 0.020, 0.075);
+          constexpr double kGimbalFollowLag = 0.032;              // s，实测带前馈云台速度斜率 (~31.7ms)
+          constexpr double kGimbalStaticLagRad = 0.50 / 57.2957795;  // rad，实测静摩擦/死区截距 (~0.56°)
+          const double raw_lag_comp_y = std::clamp(
+            plan.yaw_vel * kGimbalFollowLag + kGimbalStaticLagRad * std::tanh(plan.yaw_vel / 0.25),
+            -0.095, 0.095);
+          const double raw_lag_comp_p =
+            std::clamp(plan.pitch_vel * kGimbalFollowLag, -0.045, 0.045);
+          filt_lag_comp_y += 0.28 * (raw_lag_comp_y - filt_lag_comp_y);
+          filt_lag_comp_p += 0.28 * (raw_lag_comp_p - filt_lag_comp_p);
+          const double expected_yaw = tools::limit_rad(plan.yaw - filt_lag_comp_y);
+          const double expected_pitch = plan.pitch - filt_lag_comp_p;
           const double err_y = std::abs(tools::limit_rad(gs.yaw - expected_yaw));
           const double err_p = std::abs(gs.pitch - expected_pitch);
-          const double traj_err_y = std::abs(tools::limit_rad(plan.yaw - plan.target_yaw));
+          const double traj_err_y = static_cast<double>(plan.fire_traj_err_yaw);
 
-          plan_fire_off_ticks = plan.fire ? 0 : std::min(plan_fire_off_ticks + 1, 99);
           if (!was_firing) {
-            safe_fire = plan.fire && (err_y < yaw_tol_on) && (err_p < pitch_tol_on);
+            safe_fire = plan.fire && (traj_err_y < yaw_tol_on) && (err_y < yaw_tol_on) &&
+                        (err_p < pitch_tol_on);
+            err_y_bad_ticks = 0;
           } else {
-            const bool fire_hold_ok = plan.center_aim ? plan.fire : (plan_fire_off_ticks <= 3);
-            safe_fire = fire_hold_ok && (traj_err_y < 1.35 * yaw_tol_on) &&
-                        (err_y < 1.35 * yaw_tol_on) && (err_p < 1.35 * pitch_tol_on);
+            const bool err_y_hard_bad = (err_y >= 2.2 * yaw_tol_on);
+            err_y_bad_ticks =
+              (err_y < 1.35 * yaw_tol_on) ? 0 : std::min(err_y_bad_ticks + 1, 99);
+            const bool err_y_ok = plan.center_aim ? (err_y < 1.35 * yaw_tol_on)
+                                                  : (!err_y_hard_bad && err_y_bad_ticks <= 4);
+            safe_fire = plan.fire && (traj_err_y < 1.35 * yaw_tol_on) && err_y_ok &&
+                        (err_p < 1.35 * pitch_tol_on);
           }
         } else {
-          plan_fire_off_ticks = 99;
+          err_y_bad_ticks = 99;
+          filt_lag_comp_y = 0.0;
+          filt_lag_comp_p = 0.0;
         }
         was_firing = safe_fire;
 
@@ -177,7 +194,9 @@ int main(int argc, char * argv[])
         std::this_thread::sleep_until(next_tick);
       } else {
         was_firing = false;
-        plan_fire_off_ticks = 99;
+        err_y_bad_ticks = 99;
+        filt_lag_comp_y = 0.0;
+        filt_lag_comp_p = 0.0;
         std::this_thread::sleep_for(10ms);
         next_tick = std::chrono::steady_clock::now();
       }

@@ -86,6 +86,7 @@ private:
   int r_unlock_streak_ = 0;
   double r_anchor_ = 0.0;
   double r2_anchor_ = 0.0;
+  double h_anchor_ = 0.0;
   double locked_r_ = 0.0;
   double locked_l_ = 0.0;
   double locked_h_ = 0.0;

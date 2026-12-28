@@ -94,7 +94,9 @@ int main(int argc, char * argv[])
     uint16_t last_bullet_count = 0;
 
     bool was_firing = false;
-    int plan_fire_off_ticks = 0;
+    int err_y_bad_ticks = 0;
+    double filt_lag_comp_y = 0.0;
+    double filt_lag_comp_p = 0.0;
 
     // 1Hz 火控发弹统计（自动写入 logs/YYYY-MM-DD_HH-MM-SS.log）
     auto fire_win_t0 = std::chrono::steady_clock::now();
@@ -124,45 +126,61 @@ int main(int argc, char * argv[])
       auto gs = gimbal.state();
       auto plan = planner.plan(target, gs.bullet_speed);
 
-      // 真机闭环开火门控（按实测云台斜率校准 + 17mm 弹丸物理命中包络 + 30ms 防频闪）
+      // 真机闭环开火门控（按实测 32ms*vel+0.50° 云台滞后模型 + 进门轨迹检查 + 20ms err_y 防频闪）
       bool safe_fire = false;
       double cur_err_y_deg = 0.0;
       bool blk_y = false, blk_p = false, blk_t = false;
       if (plan.control && target.has_value() && target->is_converged()) {
         const auto & x = target->ekf_x();
         const double dist = std::max(std::hypot(x[0], x[2]), 0.5);
+        const double face_dist = std::max(dist - std::clamp(x[8], 0.15, 0.45), 0.45);
         const double half_w = (target->armor_type == auto_aim::ArmorType::big) ? 0.115 : 0.0675;
-        const double yaw_tol_on = std::clamp(std::atan2(1.15 * half_w, dist), 0.022, 0.055);
-        const double pitch_tol_on = std::clamp(std::atan2(1.25 * 0.028, dist), 0.016, 0.040);
-        constexpr double kGimbalFollowLag = 0.055;  // s，按多转速拟合实测云台纯速度斜率(~51ms)校准
-        const double lag_comp_y = std::clamp(plan.yaw_vel * kGimbalFollowLag, -0.035, 0.035);
-        const double lag_comp_p = std::clamp(plan.pitch_vel * kGimbalFollowLag, -0.025, 0.025);
-        const double expected_yaw = tools::limit_rad(plan.yaw - lag_comp_y);
-        const double expected_pitch = plan.pitch - lag_comp_p;
+        const double max_yaw_tol = (target->armor_type == auto_aim::ArmorType::big) ? 0.140 : 0.110;
+        const double yaw_tol_on = std::clamp(std::atan2(1.05 * half_w, face_dist), 0.022, max_yaw_tol);
+        const double pitch_tol_on = std::clamp(std::atan2(1.25 * 0.028, face_dist), 0.020, 0.075);
+        constexpr double kGimbalFollowLag = 0.032;              // s，实测带前馈云台速度斜率 (~31.7ms)
+        constexpr double kGimbalStaticLagRad = 0.50 / 57.2957795;  // rad，实测静摩擦/死区截距 (~0.56°)
+        const double raw_lag_comp_y = std::clamp(
+          plan.yaw_vel * kGimbalFollowLag + kGimbalStaticLagRad * std::tanh(plan.yaw_vel / 0.25),
+          -0.095, 0.095);
+        const double raw_lag_comp_p = std::clamp(plan.pitch_vel * kGimbalFollowLag, -0.045, 0.045);
+        // 匹配云台机械惯量/前馈低通时间常数(~30ms)，消除切板过零换向时 expected_yaw 瞬间跳变 1° 导致把单板连发窗劈成两段
+        filt_lag_comp_y += 0.28 * (raw_lag_comp_y - filt_lag_comp_y);
+        filt_lag_comp_p += 0.28 * (raw_lag_comp_p - filt_lag_comp_p);
+        const double expected_yaw = tools::limit_rad(plan.yaw - filt_lag_comp_y);
+        const double expected_pitch = plan.pitch - filt_lag_comp_p;
         const double err_y = std::abs(tools::limit_rad(gs.yaw - expected_yaw));
         const double err_p = std::abs(gs.pitch - expected_pitch);
-        const double traj_err_y = std::abs(tools::limit_rad(plan.yaw - plan.target_yaw));
+        const double traj_err_y = static_cast<double>(plan.fire_traj_err_yaw);
         cur_err_y_deg = err_y * 57.2957795;
 
-        plan_fire_off_ticks = plan.fire ? 0 : std::min(plan_fire_off_ticks + 1, 99);
         if (!was_firing) {
-          safe_fire = plan.fire && (err_y < yaw_tol_on) && (err_p < pitch_tol_on);
+          safe_fire = plan.fire && (traj_err_y < yaw_tol_on) && (err_y < yaw_tol_on) &&
+                      (err_p < pitch_tol_on);
+          err_y_bad_ticks = 0;
           if (plan.fire && !safe_fire) {
             blk_y = (err_y >= yaw_tol_on);
             blk_p = (err_p >= pitch_tol_on);
+            blk_t = (traj_err_y >= yaw_tol_on);
           }
         } else {
-          const bool fire_hold_ok = plan.center_aim ? plan.fire : (plan_fire_off_ticks <= 3);
-          safe_fire = fire_hold_ok && (traj_err_y < 1.35 * yaw_tol_on) &&
-                      (err_y < 1.35 * yaw_tol_on) && (err_p < 1.35 * pitch_tol_on);
+          // 切板前 plan.fire 一旦置 0 立即干脆收火；跟踪中容忍 <=40ms 的小幅换向抖动(<2.2x)，彻底杜绝把单板 190ms 窗劈成两段短脉冲
+          const bool err_y_hard_bad = (err_y >= 2.2 * yaw_tol_on);
+          err_y_bad_ticks = (err_y < 1.35 * yaw_tol_on) ? 0 : std::min(err_y_bad_ticks + 1, 99);
+          const bool err_y_ok = plan.center_aim ? (err_y < 1.35 * yaw_tol_on)
+                                                : (!err_y_hard_bad && err_y_bad_ticks <= 4);
+          safe_fire = plan.fire && (traj_err_y < 1.35 * yaw_tol_on) && err_y_ok &&
+                      (err_p < 1.35 * pitch_tol_on);
           if (plan.fire && !safe_fire) {
-            blk_y = (err_y >= 1.35 * yaw_tol_on);
+            blk_y = !err_y_ok;
             blk_p = (err_p >= 1.35 * pitch_tol_on);
             blk_t = (traj_err_y >= 1.35 * yaw_tol_on);
           }
         }
       } else {
-        plan_fire_off_ticks = 99;
+        err_y_bad_ticks = 99;
+        filt_lag_comp_y = 0.0;
+        filt_lag_comp_p = 0.0;
       }
 
       if (safe_fire && !was_firing) {
@@ -198,7 +216,7 @@ int main(int argc, char * argv[])
         const double avg_w = (win_ctrl > 0) ? (win_w_sum / win_ctrl) : 0.0;
         const int fire_ms = win_sfire * 10;
         const int avg_burst_ms = (win_bursts > 0) ? (fire_ms / win_bursts) : 0;
-        const double est_shots_s = (fire_ms * 0.001) * 13.5;  // 6500RPM 9槽拨弹盘理论满速 13.5发/s
+        const double est_shots_s = (fire_ms * 0.001) * 25.0;  // 15000RPM 实测3600°/格 稳态 25.0发/s
         tools::logger()->info(
           "[FIRE] mode={} | w={:+.2f} | ctrl={}/{} | pfire={} | send_fire={} ({}ms, bursts={}, avg={}ms, est~{:.1f}发) | blk(y/p/t)={}/{}/{} | |err_y|={:.2f}deg",
           (win_center > win_ticks / 2) ? "CENTER" : "TRACK", avg_w, win_ctrl, win_ticks, win_pfire,
@@ -250,14 +268,18 @@ int main(int argc, char * argv[])
         data["w"] = ex[7];
         data["r"] = ex[8];
         data["l"] = ex[9];
+        data["h"] = ex[10];
+        data["plate_id"] = target->last_id;
         const auto & ekf_data = target->ekf().data;
         if (ekf_data.count("r_locked")) data["r_locked"] = ekf_data.at("r_locked");
         if (ekf_data.count("imm_best_r")) data["imm_best_r"] = ekf_data.at("imm_best_r");
         if (ekf_data.count("imm_best_w")) data["imm_best_w"] = ekf_data.at("imm_best_w");
+        if (ekf_data.count("nis")) data["nis"] = ekf_data.at("nis");
       } else {
         data["w"] = 0.0;
         data["r"] = 0.0;
         data["l"] = 0.0;
+        data["h"] = 0.0;
         data["r_locked"] = 0.0;
       }
 
@@ -274,7 +296,7 @@ int main(int argc, char * argv[])
       tot_ctrl_ticks > 0 ? (100.0 * tot_pfire_ticks / tot_ctrl_ticks) : 0.0, tot_sfire_ticks,
       tot_sfire_ticks * 0.01, tot_ctrl_ticks > 0 ? (100.0 * tot_sfire_ticks / tot_ctrl_ticks) : 0.0,
       tot_bursts, tot_bursts > 0 ? (tot_sfire_ticks * 10 / tot_bursts) : 0,
-      (tot_sfire_ticks * 0.01) * 13.5);
+      (tot_sfire_ticks * 0.01) * 25.0);
   });
 
   auto fps_window_start = std::chrono::steady_clock::now();
@@ -391,12 +413,44 @@ int main(int argc, char * argv[])
     if (!targets.empty()) {
       auto target = targets.front();
 
-      // 当前帧target更新后
+      // 每 1.0s 记录一次 EKF 核心几何/状态，便于排查切板跳变
+      static auto last_ekf_log = std::chrono::steady_clock::now();
+      const auto now_ekf = std::chrono::steady_clock::now();
+      if (tools::delta_time(now_ekf, last_ekf_log) >= 1.0) {
+        const auto & ex = target.ekf_x();
+        const auto & ed = target.ekf().data;
+        const double mw = ed.count("imm_best_w") ? ed.at("imm_best_w") : 1.0;
+        const double rlk = ed.count("r_locked") ? ed.at("r_locked") : 0.0;
+        const double nis = ed.count("nis") ? ed.at("nis") : 0.0;
+        const double gg = ed.count("geom_gamma") ? ed.at("geom_gamma") : 0.0;
+        const double meas_z = armors.empty() ? 0.0 : armors.front().xyz_in_world[2];
+        const double meas_d = armors.empty() ? 0.0 : armors.front().ypd_in_world[2];
+        tools::logger()->info(
+          "[EKF] id={} n_det={} | z={:+.3f} vz={:+.3f} meas_z={:+.3f} | r={:.3f} r2={:.3f} h={:+.3f} | w={:+.2f} | mw={:.2f} lock={} gg={:.2f} nis={:.1f} d={:.2f}",
+          target.last_id, armors.size(), ex[4], ex[5], meas_z, ex[8], ex[8] + ex[9], ex[10], ex[7],
+          mw, static_cast<int>(rlk), gg, nis, meas_d);
+        last_ekf_log = now_ekf;
+      }
+
+      // 当前帧target更新后（绿色框 + 标注每块装甲板 id=0..3，当前匹配主槽位标亮黄色带 *）
       std::vector<Eigen::Vector4d> armor_xyza_list = target.armor_xyza_list();
-      for (const Eigen::Vector4d & xyza : armor_xyza_list) {
+      for (size_t id = 0; id < armor_xyza_list.size(); ++id) {
+        const auto & xyza = armor_xyza_list[id];
         auto image_points =
           solver.reproject_armor(xyza.head(3), xyza[3], target.armor_type, target.name);
         tools::draw_points(img, image_points, {0, 255, 0});
+        if (!image_points.empty()) {
+          cv::Point2f center(0.f, 0.f);
+          for (const auto & pt : image_points) center += pt;
+          center *= (1.0f / static_cast<float>(image_points.size()));
+          if (center.x >= 0 && center.x < img.cols && center.y >= 0 && center.y < img.rows) {
+            const bool is_cur = (static_cast<int>(id) == target.last_id);
+            tools::draw_text(
+              img, is_cur ? fmt::format("id:{}*", id) : fmt::format("id:{}", id),
+              {static_cast<int>(center.x) - 24, static_cast<int>(center.y) + 10},
+              is_cur ? cv::Scalar{0, 255, 255} : cv::Scalar{0, 255, 0}, 1.1, 3);
+          }
+        }
       }
 
       Eigen::Vector4d aim_xyza = planner.get_debug_xyza();
