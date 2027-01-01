@@ -328,12 +328,15 @@ target_end()
 -- ---------------------------------------------------------------------------
 -- 可执行程序定义辅助函数
 -- ---------------------------------------------------------------------------
-local function define_bin(name, src, deps, group_name, is_default)
+local function define_bin(name, src, deps, group_name, is_default, default_args)
     target(name)
         set_kind("binary")
         set_group(group_name)
         set_default(is_default)
         set_rundir("$(projectdir)")
+        if default_args then
+            set_runargs(table.unpack(default_args))
+        end
         add_files(src)
         add_deps(table.unpack(deps))
         add_links("fmt", "yaml-cpp")
@@ -345,16 +348,42 @@ local function define_bin(name, src, deps, group_name, is_default)
     target_end()
 end
 
--- ==================== 主程序（默认 `xmake` 构建） ====================
-define_bin("standard",            "src/standard.cpp",            {"auto_aim", "auto_buff", "tools", "io"}, "app", true)
-define_bin("mt_standard",         "src/mt_standard.cpp",         {"auto_aim", "auto_buff", "tools", "io"}, "app", true)
-define_bin("standard_mpc",        "src/standard_mpc.cpp",        {"auto_aim", "auto_buff", "tools", "io"}, "app", true)
-define_bin("auto_aim_debug_mpc",  "src/auto_aim_debug_mpc.cpp",  {"auto_aim", "auto_buff", "tools", "io"}, "app", true)
-define_bin("mt_auto_aim_debug",   "src/mt_auto_aim_debug.cpp",   {"auto_aim", "auto_buff", "tools", "io"}, "app", true)
-define_bin("auto_buff_debug",     "src/auto_buff_debug.cpp",     {"auto_buff", "tools", "io"},             "app", true)
-define_bin("auto_buff_debug_mpc", "src/auto_buff_debug_mpc.cpp", {"auto_buff", "tools", "io"},             "app", true)
-define_bin("uav",                 "src/uav.cpp",                 {"auto_aim", "auto_buff", "tools", "io"}, "app", true)
-define_bin("uav_debug",           "src/uav_debug.cpp",           {"auto_aim", "tools", "io"},              "app", true)
+-- ==================== 主程序：一键 `xmake run`（默认无画面实战版） ====================
+--   xmake run          / xmake run nogui  -> 无画面实战版 (standard_mpc configs/infantry_mpc.yaml)
+--   xmake run gui                         -> 有画面调试版 (auto_aim_debug_mpc configs/infantry_mpc.yaml)
+define_bin("standard_mpc",        "src/standard_mpc.cpp",        {"auto_aim", "auto_buff", "tools", "io"}, "app", true,  {"configs/infantry_mpc.yaml"})
+define_bin("auto_aim_debug_mpc",  "src/auto_aim_debug_mpc.cpp",  {"auto_aim", "auto_buff", "tools", "io"}, "app", false, {"configs/infantry_mpc.yaml"})
+
+local function define_run_alias(alias_name, real_target)
+    target(alias_name)
+        set_kind("phony")
+        set_group("app")
+        set_default(false)
+        add_deps(real_target)
+        on_run(function (target)
+            import("core.base.option")
+            import("core.project.project")
+            local dep = project.target(real_target)
+            local args = option.get("arguments")
+            if not args or #args == 0 then
+                args = {"configs/infantry_mpc.yaml"}
+            end
+            os.execv(dep:targetfile(), args, {curdir = os.projectdir()})
+        end)
+    target_end()
+end
+
+define_run_alias("nogui", "standard_mpc")
+define_run_alias("gui",   "auto_aim_debug_mpc")
+
+-- ==================== 其他历史/备用程序（按目标名构建，如 `xmake build uav`） ====================
+define_bin("standard",            "src/standard.cpp",            {"auto_aim", "auto_buff", "tools", "io"}, "app_legacy", false)
+define_bin("mt_standard",         "src/mt_standard.cpp",         {"auto_aim", "auto_buff", "tools", "io"}, "app_legacy", false)
+define_bin("mt_auto_aim_debug",   "src/mt_auto_aim_debug.cpp",   {"auto_aim", "auto_buff", "tools", "io"}, "app_legacy", false)
+define_bin("auto_buff_debug",     "src/auto_buff_debug.cpp",     {"auto_buff", "tools", "io"},             "app_legacy", false)
+define_bin("auto_buff_debug_mpc", "src/auto_buff_debug_mpc.cpp", {"auto_buff", "tools", "io"},             "app_legacy", false)
+define_bin("uav",                 "src/uav.cpp",                 {"auto_aim", "auto_buff", "tools", "io"}, "app_legacy", false)
+define_bin("uav_debug",           "src/uav_debug.cpp",           {"auto_aim", "tools", "io"},              "app_legacy", false)
 
 -- ==================== 标定工具（`xmake build -g calibration`） ====================
 define_bin("capture",                      "calibration/capture.cpp",                      {"tools", "io"}, "calibration", false)

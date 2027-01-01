@@ -28,7 +28,7 @@
 ```
 
 ### 核心模块亮点
-1. **双检测器一键切换（[configs/infantry_mpc.yaml](file:///home/lida/桌面/FDILink_ROS1/sp26/configs/infantry_mpc.yaml)）**
+1. **双检测器一键切换（[configs/infantry_mpc.yaml](configs/infantry_mpc.yaml)）**
    - `detector_type: "pure_m1"`（默认）：`IFL-Net V2 (448×336)` + `RoiCornerNet (64×64)` + 64 点稀疏边缘亚像素 6DoF 位姿解算 + 几何三门控 + 时序先验镜像消歧；
    - `detector_type: "yolo"`：兼容原版 `YOLOv5 / YOLOv8 / YOLO11` 四角点 + 49× 加速 `Solver`。
 2. **高速小陀螺纯视觉三大控制利器（零改电控）**
@@ -80,17 +80,36 @@
    ```bash
    sudo apt update
    sudo apt install -y \
-       git g++ pkg-config screen linux-tools-common \
-       libfmt-dev libeigen3-dev libspdlog-dev \
-       libyaml-cpp-dev libusb-1.0-0-dev nlohmann-json3-dev
+       git g++ pkg-config curl screen linux-tools-common \
+       libopencv-dev libfmt-dev libeigen3-dev libspdlog-dev \
+       libyaml-cpp-dev libusb-1.0-0-dev nlohmann-json3-dev \
+       intel-opencl-icd
    ```
-   - 确保已安装 **xmake (`>= 2.8`)**、**OpenCV 4**、**OpenVINO Runtime**（以及 Intel 核显 OpenCL 运行时 `intel-opencl-icd` 若要用核显加速）。
+   - 如尚未安装 `xmake` / `OpenVINO`：
+     ```bash
+     # 安装 xmake
+     curl -fsSL https://xmake.io/shget.text | bash && source ~/.bashrc
 
-2. **配置串口与核显权限（非常关键，做完需注销或重启一次！）**：
+     # 安装 OpenVINO 2024（Ubuntu 22.04；20.04 把 ubuntu22 改为 ubuntu20）
+     wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB | sudo gpg --dearmor -o /usr/share/keyrings/intel-openvino.gpg
+     echo "deb [signed-by=/usr/share/keyrings/intel-openvino.gpg] https://apt.repos.intel.com/openvino/2024 ubuntu22 main" | sudo tee /etc/apt/sources.list.d/intel-openvino.list
+     sudo apt update && sudo apt install -y openvino
+     ```
+
+2. **配置串口、核显与迈德威视相机永久免 root 权限（⚠️ 非常关键，做完必须重启一次！）**：
    ```bash
+   # 加入串口(dialout)和核显(video/render)用户组
    sudo usermod -aG dialout,video,render "$USER"
+
+   # 永久赋予迈德威视相机与 STM32 串口普通用户读写权限（防止 Permission denied）
+   echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="f622", MODE="0666"' | sudo tee /etc/udev/rules.d/88-mindvision.rules
+   echo 'KERNEL=="ttyACM*", MODE="0666"' | sudo tee /etc/udev/rules.d/89-stm32-serial.rules
+   sudo udevadm control --reload-rules && sudo udevadm trigger
+
+   # 重启让用户组权限生效
+   sudo reboot
    ```
-   重启后插上 STM32 USB 线和迈德威视相机（**务必插蓝色 USB 3.0 口**），核对设备权限：
+   重启后插上 STM32 USB 线和迈德威视相机（**务必插蓝色 USB 3.0 口，尽量与串口分开插不同排 USB 口**），核对设备：
    ```bash
    ls -l /dev/serial/by-id/*STM* /dev/ttyACM* 2>/dev/null
    ls -l /dev/dri/renderD128 2>/dev/null
@@ -105,20 +124,24 @@
 git clone https://git.simba-robotics.com/VSAG/27-Infantry-Vision.git
 cd 27-Infantry-Vision
 
-# 2. 配置 Release 构建并编译实战版 + 调试版（-j 2 防止工控机小内存 OOM）
+# 2. 配置 Release 构建并编译（-j 2 防止工控机小内存 OOM）
 xmake f -m release
-xmake build -j 2 standard_mpc && xmake build -j 2 auto_aim_debug_mpc
+xmake build -j 2 nogui && xmake build -j 2 gui
 ```
 
-> 若 OpenVINO 安装在自定义目录，第 2 步改为：`xmake f -m release --openvino_dir=/opt/intel/openvino_xxx/runtime`。
+> 一键启动速记（自动加载 `configs/infantry_mpc.yaml`，无需手敲路径）：
+> - **`xmake run`** 或 **`xmake run nogui`**：一键启动 **无画面实战版**（`standard_mpc`）
+> - **`xmake run gui`**：一键启动 **有画面调试版**（`auto_aim_debug_mpc`，带 `PRE-FIRE! / FIRE!` 火控 HUD）
+> - **⚠️ 退出程序请务必按 `Ctrl+C`（或在画面窗口按 `q`），千万不要按 `Ctrl+Z`！**（`Ctrl+Z` 只是把进程暂停挂在后台，不会释放迈德威视相机，下次启动会报 `err:-18`。）
+> - 若需指定其他配置：`xmake run gui configs/其他.yaml`；若 OpenVINO 在自定义目录，配置时加 `--openvino_dir=/opt/intel/openvino_xxx/runtime`。
 
 ---
 
 ### 步骤 3：上车联调与核对（3 分钟必检）
 
-1. **先接显示器跑一次调试版，肉眼确认画面、串口与火控**：
+1. **先接显示器一键跑有画面调试版，肉眼确认画面、串口与火控**：
    ```bash
-   ./build/linux/x86_64/release/auto_aim_debug_mpc configs/infantry_mpc.yaml
+   xmake run gui
    ```
    核对以下 4 项（也可直接看终端/日志）：
    - **相机画面**：目标数字贴纸清晰、不过暗也不过曝拖影；
@@ -126,17 +149,19 @@ xmake build -j 2 standard_mpc && xmake build -j 2 auto_aim_debug_mpc
    - **通信健康**：终端 `[COMM]` 显示 `lost=0, 0.0%`、`imu=500Hz`、`rtt <= 3 ms`；
    - **火控状态**：电控切自瞄模式后左上角显示 `MCU: AUTO_AIM`，高速小陀螺自动切 `[SKIP]`，进板前闪紫红 `PRE-FIRE!`，进窗后亮红 `FIRE! (TX=2)`。按 **`q`** 退出。
 
-2. **核对敌方颜色与现场曝光**（改 [configs/infantry_mpc.yaml](file:///home/lida/桌面/FDILink_ROS1/sp26/configs/infantry_mpc.yaml)，**纯改 YAML 无需重新编译**）：
+2. **核对敌方颜色、曝光与原生 USB 延迟**（改 [configs/infantry_mpc.yaml](configs/infantry_mpc.yaml)，**纯改 YAML 无需重新编译**）：
    - `enemy_color`: `"red"` 或 `"blue"`；
-   - `exposure_ms`：明亮场地用 `5.0`，室内偏暗/傍晚用 `6.5~9.0`（优先拧大镜头物理光圈，其次拉 `analog_gain`）。
+   - `exposure_ms`：明亮场地用 `5.0`，室内偏暗/傍晚用 `6.5~9.0`（优先拧大镜头物理光圈，其次拉 `analog_gain`）；
+   - `imu_time_offset_ms`：原生物理 NUC 相对虚拟机延迟更低，对静止靶快速左右甩枪复核一次（通常 `3.0~5.0 ms`）。
 
 ---
 
 ### 步骤 4：正式比赛 / 无屏幕实战启动
 
-#### 方式 A：前台直接运行实战版（无弹窗，推荐日常训练）
+#### 方式 A：一键运行无画面实战版（默认，无弹窗、推荐日常训练）
 ```bash
-./build/linux/x86_64/release/standard_mpc configs/infantry_mpc.yaml
+xmake run
+# 等价于：xmake run nogui  或  ./build/linux/x86_64/release/standard_mpc
 ```
 
 #### 方式 B：带自动重启看门狗运行（推荐上场测试）
@@ -170,7 +195,27 @@ xmake build -j 2 standard_mpc && xmake build -j 2 auto_aim_debug_mpc
 
 ---
 
-## 四、现场实弹快速调参速查表（只改 [infantry_mpc.yaml](file:///home/lida/桌面/FDILink_ROS1/sp26/configs/infantry_mpc.yaml)，免编译）
+### 步骤 5：日常更新 NUC 程序（5~15 秒增量完成）
+
+```bash
+cd ~/27-Infantry-Vision
+
+# 1. 若后台跑着 autostart.sh，先停掉旧进程
+screen -S sp26_mpc -X quit 2>/dev/null || true
+
+# 2. 拉取最新代码（--autostash 自动保留现场微调的 yaml）
+git pull --rebase --autostash
+
+# 3. 只改 yaml 可跳过此步；改了 C++ 代码或 xmake.lua 则增量编译：
+xmake build -j 2 nogui && xmake build -j 2 gui
+
+# 4. 重新启动（三选一）：xmake run / xmake run gui / ./autostart.sh
+xmake run
+```
+
+---
+
+## 四、现场实弹快速调参速查表（只改 [infantry_mpc.yaml](configs/infantry_mpc.yaml)，免编译）
 
 | 现场现象 | 调整参数 | 调整方向 |
 |---|---|---|
@@ -189,13 +234,28 @@ xmake build -j 2 standard_mpc && xmake build -j 2 auto_aim_debug_mpc
 
 ## 五、常见问题排查
 
-1. **`Failed to open serial` / 找不到串口**：
-   - 检查是否已加入 `dialout` 组并重启；
+1. **`Failed to open serial: Permission denied`（串口权限拒绝）**：
+   - 原因：未加入 `dialout` 组、加完未重启，或未配置 udev 规则；
+   - **永久修复**：执行上面「步骤 1 第 2 条」添加 `dialout` 组 + `89-stm32-serial.rules` 后 `sudo reboot`；
+   - **临时 3 秒急救（不重启立刻测试）**：
+     ```bash
+     sudo chmod 666 /dev/ttyACM0 && xmake run gui
+     ```
+2. **`CameraInit Failed, err:-18` / `Failed to init camera!` 循环刷屏**：
+   - 原因：`err: -18`（`CAMERA_STATUS_DEVICE_IS_OPENED`）表示**相机已被另一个进程占用**，最常见原因是上一次退出程序时误按了 **`Ctrl+Z`（挂起到后台未退出）**，或另一个终端/`screen`/迈德威视官方软件仍占着相机；
+   - **恢复方法**：先按 `Ctrl+C` 停掉当前刷屏程序，清掉后台残留进程再重启：
+     ```bash
+     screen -S sp26_mpc -X quit 2>/dev/null || true
+     pkill -9 -f "standard_mpc|auto_aim_debug_mpc|watchdog_mpc" 2>/dev/null || true
+     xmake run gui
+     ```
+   - 若清完进程后仍报 `-18`，**拔插一次相机 USB 线**让相机彻底断电复位即可；以后退出程序务必用 **`Ctrl+C`** 或窗口内按 **`q`**，勿用 `Ctrl+Z`。
+3. **`Failed to open serial: No such file or directory`（找不到串口）**：
    - `ls /dev/ttyACM* /dev/serial/by-id/*` 确认电控 USB 已上电识别（代码已自动兼容重枚举与换板，无需手动改序列号）。
-2. **工控机 `device: AUTO` 启动慢 10 秒**：
+4. **工控机 `device: AUTO` 启动慢 10 秒**：
    - 仅首次编译核显 OpenCL 内核需要约 10 秒，随后会自动缓存在 `~/.cache/openvino`，二次启动 `< 1 秒`。
-3. **帧率偏低或 CPU 占用高**：
+5. **帧率偏低或 CPU 占用高**：
    - 实战务必跑 **`standard_mpc`**（不要跑带 `imshow` 的 `auto_aim_debug_mpc`）；
    - 确认 `enable_recorder: false`、`ifl_ov_threads: 2`，并开启 CPU 性能模式：`sudo cpupower frequency-set -g performance`。
-4. **如何确认电控与视觉通信是否丢包**：
+6. **如何确认电控与视觉通信是否丢包**：
    - 看 `logs/` 最新日志中的 `[COMM]` 行：`lost=0, 0.0%`、`imu=500Hz`、`rtt < 3 ms` 即完全健康。

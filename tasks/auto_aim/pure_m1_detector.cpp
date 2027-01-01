@@ -129,7 +129,15 @@ PureM1Detector::PureM1Detector(const std::string & config_path, bool debug) : de
   if (!corner_path.empty()) {
     std::error_code ec;
     if (fs::exists(corner_path, ec)) {
-      corner_prior_ = std::make_unique<tav_pose::RoiCornerPrior>(corner_path, accel);
+      // 异构流水线分工：主检测网 ifl_net(448x336) 放核显 GPU 后台推理，
+      // 极轻 64x64 角点网(122KB, CPU仅0.15ms)默认留在 CPU 主线程，与核显 100% 并发且零 GPU 排队开销。
+      const std::string corner_ov_str =
+        read_yaml_or<std::string>(yaml, "ifl_corner_ov_device", "cpu");
+      tav_pose::InferAccelConfig corner_accel = accel;
+      corner_accel.ov_mode = tav_pose::parse_ov_device_mode(corner_ov_str);
+      corner_accel.gpu_mode =
+        (corner_ov_str == "cpu") ? tav_pose::GpuMode::Off : accel.gpu_mode;
+      corner_prior_ = std::make_unique<tav_pose::RoiCornerPrior>(corner_path, corner_accel);
     }
   }
 

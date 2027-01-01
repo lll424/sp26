@@ -36,6 +36,7 @@ m1_fast_1d: true                # 快速 1D 原始灰度法向采样
 enable_recorder: false          # 关闭后台AVI录屏，省下 30~50% 工控机CPU与硬盘写入
 enable_buff: true               # 若纯打自瞄可改 false 跳过能量机关模型加载，开机秒启
 ifl_ov_threads: 2               # 限制 OpenVINO CPU 线程数为 2，给 100Hz 火控与 500Hz 串口留足核
+ifl_corner_ov_device: "cpu"     # 64x64 极轻角点网放 CPU（0.15ms），与核显 GPU 跑的 448x336 主检测网真正异构并发
 
 #####-----神经网络参数-----#####
 yolo_name: yolov5
@@ -43,8 +44,9 @@ classify_model: assets/tiny_resnet.onnx
 yolo11_model_path: assets/yolo11.xml
 yolov8_model_path: assets/yolov8.xml
 yolov5_model_path: assets/yolov5.xml
-# AUTO：启动时自动实测核显 GPU 与 CPU 谁更快并择优选用（工控机自动吃核显，虚拟机自动退 CPU，一版配置两头通用）
-device: AUTO
+# AUTO:GPU,CPU（推荐异构并发）：主检测网 ifl_net 跑核显 GPU，角点网+稀疏边缘+EKF+TinyMPC 跑 CPU，双端流水线并行（无核显环境自动安全回退 CPU）
+# 若切 detector_type: "yolo" 且工控机确认有核显，可改为 "MULTI:GPU,CPU" 让 3 路异步请求同时吃满 CPU+GPU
+device: "AUTO:GPU,CPU"
 min_confidence: 0.6
 use_traditional: true
 
