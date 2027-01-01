@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <vector>
 
 #include "tools/logger.hpp"
@@ -11,10 +12,47 @@
 
 namespace io
 {
+namespace
+{
+std::string resolve_serial_port(const std::string & preferred)
+{
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  if (!preferred.empty() && preferred != "auto" && fs::exists(preferred, ec)) {
+    return preferred;
+  }
+
+  // 优先自动扫描 /dev/serial/by-id 下的 STM32 虚拟串口（支持换板/换工控机免改序列号）
+  const fs::path by_id_dir("/dev/serial/by-id");
+  if (fs::exists(by_id_dir, ec) && fs::is_directory(by_id_dir, ec)) {
+    std::vector<std::string> matches;
+    for (const auto & entry : fs::directory_iterator(by_id_dir, ec)) {
+      const std::string name = entry.path().filename().string();
+      if (
+        name.find("STMicroelectronics") != std::string::npos ||
+        name.find("STM32") != std::string::npos) {
+        matches.push_back(entry.path().string());
+      }
+    }
+    if (!matches.empty()) {
+      std::sort(matches.begin(), matches.end());
+      return matches.front();
+    }
+  }
+
+  // 兜底扫描 /dev/ttyACM0..3
+  for (int i = 0; i < 4; ++i) {
+    const std::string dev = "/dev/ttyACM" + std::to_string(i);
+    if (fs::exists(dev, ec)) return dev;
+  }
+  return preferred;
+}
+}  // namespace
+
 Gimbal::Gimbal(const std::string & config_path)
 {
   auto yaml = tools::load(config_path);
-  auto com_port = tools::read<std::string>(yaml, "com_port");
+  configured_port_ = tools::read<std::string>(yaml, "com_port");
   const bool allow_no_serial =
     yaml["allow_no_serial"] ? yaml["allow_no_serial"].as<bool>() : false;
   const float default_bullet_speed =
@@ -36,9 +74,16 @@ Gimbal::Gimbal(const std::string & config_path)
       reason, default_bullet_speed);
   };
 
-  if (com_port.empty() || com_port == "mock" || com_port == "none") {
-    enter_mock("com_port=" + com_port);
+  if (configured_port_.empty() || configured_port_ == "mock" || configured_port_ == "none") {
+    enter_mock("com_port=" + configured_port_);
     return;
+  }
+
+  const std::string com_port = resolve_serial_port(configured_port_);
+  if (com_port != configured_port_) {
+    tools::logger()->warn(
+      "[Gimbal] 配置串口 {} 未找到，已自动切换至检测到的 STM32 串口 {}", configured_port_,
+      com_port);
   }
 
   try {
@@ -517,15 +562,17 @@ void Gimbal::reconnect()
     if (quit_) break;
 
     try {
+      const std::string resolved = resolve_serial_port(configured_port_);
       {
         std::lock_guard<std::mutex> tx_lk(serial_tx_mutex_);
-        serial_.open();  // 尝试重新打开
+        if (!resolved.empty()) serial_.setPort(resolved);
+        serial_.open();  // 尝试重新打开（支持断电重枚举后的新设备路径）
       }
       {
         std::lock_guard<std::mutex> lk(rx_mutex_);
         rx_history_.clear();
       }
-      tools::logger()->info("[Gimbal] Reconnected serial successfully.");
+      tools::logger()->info("[Gimbal] Reconnected serial successfully on {}.", resolved);
       break;
     } catch (const std::exception & e) {
       tools::logger()->warn("[Gimbal] Reconnect failed: {}", e.what());

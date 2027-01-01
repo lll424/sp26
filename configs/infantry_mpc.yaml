@@ -32,14 +32,19 @@ m1_prior_rot_penalty: 0.35
 m1_prior_trans_penalty: 0.015
 m1_fast_1d: true                # 快速 1D 原始灰度法向采样
 
+# 实战（工控机无屏幕）配置项
+enable_recorder: false          # 关闭后台AVI录屏，省下 30~50% 工控机CPU与硬盘写入
+enable_buff: true               # 若纯打自瞄可改 false 跳过能量机关模型加载，开机秒启
+ifl_ov_threads: 2               # 限制 OpenVINO CPU 线程数为 2，给 100Hz 火控与 500Hz 串口留足核
+
 #####-----神经网络参数-----#####
 yolo_name: yolov5
 classify_model: assets/tiny_resnet.onnx
 yolo11_model_path: assets/yolo11.xml
 yolov8_model_path: assets/yolov8.xml
 yolov5_model_path: assets/yolov5.xml
-# 物理工控机核显推荐 GPU 或 MULTI:GPU,CPU；虚拟机中请改为 CPU
-device: CPU
+# AUTO：启动时自动实测核显 GPU 与 CPU 谁更快并择优选用（工控机自动吃核显，虚拟机自动退 CPU，一版配置两头通用）
+device: AUTO
 min_confidence: 0.6
 use_traditional: true
 

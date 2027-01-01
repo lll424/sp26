@@ -105,6 +105,7 @@ private:
   };
 
   serial::Serial serial_;
+  std::string configured_port_;
 
   std::thread thread_;
   std::atomic<bool> quit_ = false;
