@@ -41,6 +41,26 @@ struct __attribute__((packed)) VisionToGimbal
 
 static_assert(sizeof(VisionToGimbal) == 18);
 
+// 带序号回传校验的扩展协议（configs/*.yaml 设 enable_seq_echo: true 且电控同步升级后生效）：
+//   - 电控 -> 视觉：26 字节（原 22B + uint16_t ack_seq + uint16_t rx_cnt）
+//   - 视觉 -> 电控：20 字节（原 18B + uint16_t seq）
+struct __attribute__((packed)) GimbalToVisionSeq
+{
+  GimbalToVision base;
+  uint16_t ack_seq = 0;  // 电控最近一次成功解码到的视觉包 seq
+  uint16_t rx_cnt = 0;   // 电控累计成功解码的视觉包总数（区分“真丢包”与“USB合包”）
+};
+
+static_assert(sizeof(GimbalToVisionSeq) == 26);
+
+struct __attribute__((packed)) VisionToGimbalSeq
+{
+  VisionToGimbal base;
+  uint16_t seq = 0;      // 视觉发包递增序号（1..65535 循环，0 保留为未收到）
+};
+
+static_assert(sizeof(VisionToGimbalSeq) == 20);
+
 enum class GimbalMode
 {
   IDLE,        // 空闲
@@ -89,9 +109,38 @@ private:
   std::thread thread_;
   std::atomic<bool> quit_ = false;
   bool mock_mode_ = false;
+  bool enable_seq_echo_ = false;
   double imu_time_offset_ms_ = 0.0;
   mutable std::mutex mutex_;
   mutable std::mutex serial_tx_mutex_;
+
+  // 通信序号回传与丢包/RTT 统计（enable_seq_echo_ == true 时启用）
+  struct TxStamp
+  {
+    uint16_t seq = 0;
+    std::chrono::steady_clock::time_point t{};
+  };
+  mutable std::mutex seq_mutex_;
+  uint16_t tx_seq_ = 0;
+  TxStamp tx_stamps_[256];
+  bool has_ack_ = false;
+  uint16_t last_ack_seq_ = 0;
+  uint16_t last_rx_cnt_ = 0;
+  std::chrono::steady_clock::time_point last_ack_time_{};
+  std::chrono::steady_clock::time_point comm_win_t0_{};
+  int win_tx_pkts_ = 0;
+  int win_rx_imu_ = 0;
+  int win_ack_span_ = 0;
+  int win_mcu_rx_ = 0;
+  int win_lost_ = 0;
+  int win_rtt_cnt_ = 0;
+  double win_rtt_sum_ms_ = 0.0;
+  double win_rtt_max_ms_ = 0.0;
+  double win_max_gap_ms_ = 0.0;
+  long long tot_tx_pkts_ = 0;
+  long long tot_ack_span_ = 0;
+  long long tot_mcu_rx_ = 0;
+  long long tot_lost_ = 0;
 
   GimbalToVision rx_data_;
 

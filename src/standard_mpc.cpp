@@ -57,6 +57,17 @@ int main(int argc, char * argv[])
   const std::string detector_type =
     yaml["detector_type"] ? yaml["detector_type"].as<std::string>() : "yolo";
   const bool use_pure_m1 = (detector_type == "pure_m1");
+  const double yaw_vel_ff_scale =
+    yaml["yaw_vel_ff_scale"] ? yaml["yaw_vel_ff_scale"].as<double>() : 1.0;
+  const double yaw_acc_ff_gain =
+    yaml["yaw_acc_ff_gain"] ? yaml["yaw_acc_ff_gain"].as<double>() : 0.0;
+  const double yaw_ff_max_vel =
+    yaml["yaw_ff_max_vel"] ? yaml["yaw_ff_max_vel"].as<double>() : 5.5;
+  const double kGimbalFollowLag =
+    yaml["gimbal_follow_lag_s"] ? yaml["gimbal_follow_lag_s"].as<double>() : 0.032;
+  tools::logger()->info(
+    "[FF] yaw_vel_ff_scale={:.2f} | yaw_acc_ff_gain={:.3f}s | max_vel={:.2f}rad/s | follow_lag={:.1f}ms",
+    yaw_vel_ff_scale, yaw_acc_ff_gain, yaw_ff_max_vel, kGimbalFollowLag * 1000.0);
 
   std::unique_ptr<auto_aim::multithread::MultiThreadDetector> yolo_detector;
   std::unique_ptr<auto_aim::PureM1Detector> m1_detector;
@@ -116,13 +127,19 @@ int main(int argc, char * argv[])
   });
 
   auto plan_thread = std::thread([&]() {
-    constexpr auto kPeriod = 10ms;  // 100 Hz 确定性发包节拍
+    constexpr int kPeriodMs = 10;
+    constexpr double kPeriodSec = kPeriodMs * 0.001;
+    constexpr auto kPeriod = std::chrono::milliseconds(kPeriodMs);  // 100 Hz 确定性发包节拍
     auto next_tick = std::chrono::steady_clock::now();
 
     bool was_firing = false;
     int err_y_bad_ticks = 0;
     double filt_lag_comp_y = 0.0;
     double filt_lag_comp_p = 0.0;
+    double filt_gs_yaw_vel = 0.0;
+    double filt_yaw_acc = 0.0;
+    double yaw_bias_est = 0.0;
+    double prev_bias_w_sign = 0.0;
 
     while (!quit) {
       if (!target_queue.empty() && gimbal.mode() == io::GimbalMode::AUTO_AIM) {
@@ -132,9 +149,12 @@ int main(int argc, char * argv[])
           target = std::nullopt;
         }
         auto gs = gimbal.state();
+        if (std::isfinite(gs.yaw_vel)) {
+          filt_gs_yaw_vel += 0.65 * (static_cast<double>(gs.yaw_vel) - filt_gs_yaw_vel);
+        }
         auto plan = planner.plan(target, gs.bullet_speed);
 
-        // 真机闭环开火门控（按实测 32ms*vel+0.50° 云台滞后模型 + 进门轨迹检查 + 20ms err_y 防频闪）
+        // 真机闭环开火门控（位置+真实云台角速度防切板交错误射）+ 纯稳态偏置观测器
         bool safe_fire = false;
         if (plan.control && target.has_value() && target->is_converged()) {
           const auto & x = target->ekf_x();
@@ -142,10 +162,9 @@ int main(int argc, char * argv[])
           const double face_dist = std::max(dist - std::clamp(x[8], 0.15, 0.45), 0.45);
           const double half_w = (target->armor_type == auto_aim::ArmorType::big) ? 0.115 : 0.0675;
           const double max_yaw_tol = (target->armor_type == auto_aim::ArmorType::big) ? 0.140 : 0.110;
-          const double yaw_tol_on = std::clamp(std::atan2(1.05 * half_w, face_dist), 0.022, max_yaw_tol);
+          const double yaw_tol_on = std::clamp(std::atan2(0.85 * half_w, face_dist), 0.019, max_yaw_tol);
           const double pitch_tol_on = std::clamp(std::atan2(1.25 * 0.028, face_dist), 0.020, 0.075);
-          constexpr double kGimbalFollowLag = 0.032;              // s，实测带前馈云台速度斜率 (~31.7ms)
-          constexpr double kGimbalStaticLagRad = 0.50 / 57.2957795;  // rad，实测静摩擦/死区截距 (~0.56°)
+          constexpr double kGimbalStaticLagRad = 0.20 / 57.2957795;  // rad，基础静差（其余漂移由 yaw_bias_est 闭环清零）
           const double raw_lag_comp_y = std::clamp(
             plan.yaw_vel * kGimbalFollowLag + kGimbalStaticLagRad * std::tanh(plan.yaw_vel / 0.25),
             -0.095, 0.095);
@@ -155,49 +174,102 @@ int main(int argc, char * argv[])
           filt_lag_comp_p += 0.28 * (raw_lag_comp_p - filt_lag_comp_p);
           const double expected_yaw = tools::limit_rad(plan.yaw - filt_lag_comp_y);
           const double expected_pitch = plan.pitch - filt_lag_comp_p;
-          const double err_y = std::abs(tools::limit_rad(gs.yaw - expected_yaw));
+          const double err_y_signed = tools::limit_rad(gs.yaw - expected_yaw);
+          const double err_y = std::abs(err_y_signed);
           const double err_p = std::abs(gs.pitch - expected_pitch);
           const double traj_err_y = static_cast<double>(plan.fire_traj_err_yaw);
 
+          const bool need_vel_gate =
+            (!plan.center_aim) && (!plan.in_pre_fire) && (std::abs(plan.yaw_vel) > 0.15);
+          const bool vel_ok_on = !need_vel_gate || (filt_gs_yaw_vel * plan.yaw_vel > -0.25);
+
           if (!was_firing) {
-            safe_fire = plan.fire && (traj_err_y < yaw_tol_on) && (err_y < yaw_tol_on) &&
-                        (err_p < pitch_tol_on);
+            safe_fire = plan.fire && vel_ok_on && (traj_err_y < yaw_tol_on) &&
+                        (err_y < yaw_tol_on) && (err_p < pitch_tol_on);
             err_y_bad_ticks = 0;
           } else {
-            const bool err_y_hard_bad = (err_y >= 2.2 * yaw_tol_on);
+            const bool err_y_hard_bad = (err_y >= 2.4 * yaw_tol_on);
             err_y_bad_ticks =
-              (err_y < 1.35 * yaw_tol_on) ? 0 : std::min(err_y_bad_ticks + 1, 99);
-            const bool err_y_ok = plan.center_aim ? (err_y < 1.35 * yaw_tol_on)
+              (err_y < 1.50 * yaw_tol_on) ? 0 : std::min(err_y_bad_ticks + 1, 99);
+            const bool err_y_ok = plan.center_aim ? (err_y < 1.50 * yaw_tol_on)
                                                   : (!err_y_hard_bad && err_y_bad_ticks <= 4);
-            safe_fire = plan.fire && (traj_err_y < 1.35 * yaw_tol_on) && err_y_ok &&
+            safe_fire = plan.fire && (traj_err_y < 1.50 * yaw_tol_on) && err_y_ok &&
                         (err_p < 1.35 * pitch_tol_on);
+          }
+
+          const double cur_w = x[7];
+          const double cur_w_sign = (std::abs(cur_w) >= 1.0) ? ((cur_w > 0.0) ? 1.0 : -1.0) : 0.0;
+          if (cur_w_sign == 0.0 || plan.center_aim) {
+            yaw_bias_est *= 0.94;
+            if (std::abs(yaw_bias_est) < 1e-4) yaw_bias_est = 0.0;
+            prev_bias_w_sign = 0.0;
+          } else {
+            if (prev_bias_w_sign != 0.0 && cur_w_sign != prev_bias_w_sign) {
+              yaw_bias_est = 0.0;
+            }
+            prev_bias_w_sign = cur_w_sign;
+            constexpr double kBiasGainFast = 0.028;
+            constexpr double kBiasGainSlow = 0.015;
+            constexpr double kBiasFastThresh = 0.60 / 57.2957795;
+            constexpr double kBiasStepMax = 1.5 / 57.2957795;
+            constexpr double kBiasMax = 3.0 / 57.2957795;
+            constexpr double kBiasUpdateErrMax = 3.2 / 57.2957795;
+            if (plan.fire && !plan.in_pre_fire && vel_ok_on && err_y < kBiasUpdateErrMax) {
+              const double gain = (err_y > kBiasFastThresh) ? kBiasGainFast : kBiasGainSlow;
+              const double e_clamped = std::clamp(err_y_signed, -kBiasStepMax, kBiasStepMax);
+              yaw_bias_est = std::clamp(yaw_bias_est + gain * e_clamped, -kBiasMax, kBiasMax);
+            }
           }
         } else {
           err_y_bad_ticks = 99;
           filt_lag_comp_y = 0.0;
           filt_lag_comp_p = 0.0;
+          filt_yaw_acc = 0.0;
+          yaw_bias_est = 0.0;
+          prev_bias_w_sign = 0.0;
         }
         was_firing = safe_fire;
+
+        double send_yaw_vel = static_cast<double>(plan.yaw_vel);
+        double hold_phase_comp = 0.0;
+        if (plan.control && target.has_value() && target->is_converged() && !plan.center_aim) {
+          const double cur_w = target->ekf_x()[7];
+          const double acc_scale = std::clamp((std::abs(cur_w) - 0.8) / 1.0, 0.0, 1.0);
+          filt_yaw_acc += 0.55 * (static_cast<double>(plan.yaw_acc) - filt_yaw_acc);
+          const double raw_ff_vel =
+            yaw_vel_ff_scale * static_cast<double>(plan.yaw_vel) +
+            (yaw_acc_ff_gain * acc_scale) * filt_yaw_acc;
+          send_yaw_vel = std::clamp(raw_ff_vel, -yaw_ff_max_vel, yaw_ff_max_vel);
+          hold_phase_comp = 0.004 * (send_yaw_vel - static_cast<double>(plan.yaw_vel));
+        } else {
+          filt_yaw_acc = 0.0;
+        }
 
         {
           std::lock_guard<std::mutex> lk(send_mtx);
           if (gimbal.mode() == io::GimbalMode::AUTO_AIM) {
+            const float send_yaw = static_cast<float>(
+              tools::limit_rad(static_cast<double>(plan.yaw) - yaw_bias_est - hold_phase_comp));
             gimbal.send(
-              plan.control, safe_fire, plan.yaw, plan.yaw_vel, plan.yaw_acc, plan.pitch,
-              plan.pitch_vel, plan.pitch_acc);
+              plan.control, safe_fire, send_yaw, static_cast<float>(send_yaw_vel), plan.yaw_acc,
+              plan.pitch, plan.pitch_vel, plan.pitch_acc);
           }
         }
 
         next_tick += kPeriod;
         auto now = std::chrono::steady_clock::now();
-        if (now > next_tick + 20ms) next_tick = now;
+        if (now > next_tick + 2 * kPeriod) next_tick = now;
         std::this_thread::sleep_until(next_tick);
       } else {
         was_firing = false;
         err_y_bad_ticks = 99;
         filt_lag_comp_y = 0.0;
         filt_lag_comp_p = 0.0;
-        std::this_thread::sleep_for(10ms);
+        filt_gs_yaw_vel = 0.0;
+        filt_yaw_acc = 0.0;
+        yaw_bias_est = 0.0;
+        prev_bias_w_sign = 0.0;
+        std::this_thread::sleep_for(kPeriod);
         next_tick = std::chrono::steady_clock::now();
       }
     }

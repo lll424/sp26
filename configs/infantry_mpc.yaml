@@ -45,8 +45,8 @@ use_traditional: true
 
 #####-----迈德威视工业相机参数-----#####
 camera_name: "mindvision"
-exposure_ms: 5.0        # 短曝光防 5~11 rad/s 拖影并解锁 100+ FPS（画面暗请调高 analog_gain，勿拉高曝光）
-analog_gain: 4.0        # 模拟增益倍数（如 2.0~8.0，0 表示保持相机默认）
+exposure_ms: 9       # 傍晚/室内暗光提亮（SKIP模式回滑速度减半不怕拖影，且上限仍有154fps）
+analog_gain: 12.0       # 模拟增益提至 12.0（自动钳位到相机硬件上限，零拖影大幅提亮白数字贴纸）
 frame_speed: 2          # 读出速度档位（0=低速, 1=普通, 2=高速，自动钳位到相机最高档）
 gamma: 0.5
 vid_pid: "f622:d13a"
@@ -87,31 +87,43 @@ force_default_bullet_speed: false
 # 相机取图时间戳相对真实曝光的传输延迟补偿（ms，查姿态时自动查 t - imu_time_offset_ms）
 # 精调口诀（对静止靶快速甩枪）：若 target_yaw 往云台运动同向偏 -> 加大；往反向偏 -> 减小（支持负值）。
 imu_time_offset_ms: 6.5
+# 通信序号回传丢包/RTT 校验开关（false=原协议 TX=18B/RX=22B；电控同步升级 vision.c 后改为 true 启用 TX=20B/RX=26B）
+enable_seq_echo: true
 
 #####-----planner参数（TinyMPC）-----#####
 yaw_offset: 0.7        # degree，实弹标定（正值往左移，修正 1.8m 静止偏右 ~2cm）
-pitch_offset: 0.0      # degree，实弹标定（负值压低枪口，正值抬高枪口）
+pitch_offset: -0.05    # degree，实弹标定（-0.30偏低、+0.20略高，取正中-0.05在2.8m处压低约1.25cm）
 # 枪口相对云台坐标原点(IMU/旋转中心)的竖直偏移（m），枪口偏高为正。
 # 注意：填了 t_camera2gimbal[2]=-0.084 后，坐标原点已自动移到 IMU/云台中心（不再是相机中心），
 # 原先枪口比相机高 70mm、相机比 IMU 低 84mm -> 枪口相对 IMU 约 -0.014m（先设为 0.0，避免重复扣除 84mm）。
 muzzle_height: 0.0
-# 拨弹/发弹延迟提前收火量（s），匹配电控 15000RPM(25Hz) 约 35~45ms 停火到出膛延迟，避免切板尾弹飞空
-fire_delay_time: 0.04
-# 进板提前枪预起转量（s，须 <= fire_delay_time，0.0 表示关闭）：15000RPM 半格仅 ~20ms，收紧到 10ms 防首弹偏边
-fire_pre_time: 0.01
+# 拨弹/发弹延迟提前收火量（s）：匹配实测 70ms 拨弹出弹延迟，在离开正对区前 70ms 提前收火（杜绝离开侧尾弹打到轮罩）
+fire_delay_time: 0.070
+# 进板提前枪预起转量（s，须 <= fire_delay_time）：在装甲板进入正对扫射窗前 70ms 提前发 TX=2 起转拨弹盘，第一发即命中正对装甲板！
+fire_pre_time: 0.070
 # 开火轨迹重合容差（rad，0.020 rad ≈ 1.15°，匹配 17mm 弹丸真实物理命中包络，避免切板前后过早截断拉低射频）
 fire_thresh: 0.020
 decision_speed: 7      # rad/s，在 [0, decision_speed] 之间按 |w| 连续平滑插值动态延迟
-high_speed_delay_time: 0.075  # s，近中距实弹校准（原 0.115 偏大导致 1.8m 高速超前）
-low_speed_delay_time: 0.080   # s
-# GM6020 库仑静摩擦/PID死区动态前馈补偿（degree，静止自动归零，跟转按运动方向平滑叠加，全转速通用）
-yaw_friction_comp_deg: 0.35
-# 高速自动锁中心模式阈值（rad/s）：|w| >= 6.0 进入锁中心守口打法，<= 5.2 退回跟板（0 表示关闭）
-center_aim_speed: 0
-# 锁中心模式下允许开火的板面正对半角（degree，越大射频越猛，越小命中率越集中；推荐 20~26°）
-center_aim_fire_deg: 24.0
+high_speed_delay_time: 0.038  # s，适配6000RPM慢推弹+9ms曝光中点+SKIP极低滞后(补回被b=-0.5°反向拖掉的滞后)
+low_speed_delay_time: 0.042   # s，同步匹配
+# GM6020 库仑静摩擦/PID死区动态前馈补偿（degree）：匹配基础静差0.20°，其余漂移由视觉闭环观测器实时自适应抵消
+yaw_friction_comp_deg: 0.20
+# 视觉侧电控逆动力学前馈注入（0改电控，借 yaw_vel 补足 FF_GAIN=0.65 并注入 TinyMPC yaw_acc 加速度前馈；设 1.0 / 0.0 / 0.032 可一键退回原版）
+yaw_vel_ff_scale: 1.38        # 速度前馈倍率（1.38*0.65≈0.90 有效速度前馈）
+yaw_acc_ff_gain: 0.022        # 加速度前馈注入系数 s（挂+0.5kg大惯量更需要加速度前馈：降到0.012导致|err_y|由0.80°恶化到1.05°）
+yaw_ff_max_vel: 5.5           # 注入后发给电控的 yaw_vel 安全限幅 rad/s（低于电控 395.5°/s=6.90 rad/s）
+gimbal_follow_lag_s: 0.012    # 闭环门控预期滞后 s（17-22-02实测SKIP下b=-0.50°证明真实滞后仅~11ms，不再把枪口往后拖）
+# 高速隔一打一（单板从左打到右全程跟扫）：|w|>=skip_plate_speed(4板)自动启用，设0.0一键关闭
+skip_plate_speed: 5.2         # rad/s，进入阈值（退出迟滞 -0.7 -> 4.5 rad/s）
+skip_plate_span_deg: 34.0     # degree，正对扫射半角（配合 bias=5° 形成正对区 [-39°, +29°]，前70ms提前枪起转、后70ms提前收火，整串实弹全打正面！）
+# 旋转目标提前切板偏置（degree，双向对称；启用70ms提前枪后无需大幅偏置，小偏置 5° 即可居中）
+plate_switch_bias_deg: 5.0
+# 高速自动锁中心模式阈值（rad/s）：仅 |w| >= 12.0 才进锁中心守口打法，12 rad/s 以下全程跟板
+center_aim_speed: 12.0
+# 锁中心模式下允许开火的板面正对半角（degree，贴合 r=0.3m 小装甲板真实 ±15° 物理包络，避免打飞板边）
+center_aim_fire_deg: 16.0
 
-# Phase 4 用 gimbal_response_test 实测云台最大角加速度后填入（留 15%~20% 余量）
+# Phase 4 用 gimbal_response_test 实测云台最大角加速度后填入（36超出实车回追能力导致err_y从0.73°涨到0.85°且连发被劈碎，退回29）
 max_yaw_acc: 29
 Q_yaw: [9e6, 0]
 R_yaw: [1]

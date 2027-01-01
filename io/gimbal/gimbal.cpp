@@ -22,6 +22,10 @@ Gimbal::Gimbal(const std::string & config_path)
   if (yaml["imu_time_offset_ms"]) {
     imu_time_offset_ms_ = yaml["imu_time_offset_ms"].as<double>();
   }
+  if (yaml["enable_seq_echo"]) {
+    enable_seq_echo_ = yaml["enable_seq_echo"].as<bool>();
+  }
+  comm_win_t0_ = std::chrono::steady_clock::now();
 
   auto enter_mock = [&](const std::string & reason) {
     mock_mode_ = true;
@@ -70,7 +74,8 @@ Gimbal::Gimbal(const std::string & config_path)
     }
   }
   tools::logger()->info(
-    "[Gimbal] First q received. (imu_time_offset_ms={:.1f} ms)", imu_time_offset_ms_);
+    "[Gimbal] First q received. (imu_time_offset_ms={:.1f} ms, seq_echo={})",
+    imu_time_offset_ms_, enable_seq_echo_ ? "ON (TX=20B, RX=26B)" : "OFF (TX=18B, RX=22B)");
 }
 
 Gimbal::~Gimbal()
@@ -78,6 +83,13 @@ Gimbal::~Gimbal()
   quit_ = true;
   rx_cv_.notify_all();
   if (thread_.joinable()) thread_.join();
+  if (enable_seq_echo_ && tot_tx_pkts_ > 0) {
+    const double loss_pct =
+      (tot_ack_span_ > 0) ? (100.0 * tot_lost_ / static_cast<double>(tot_ack_span_)) : 0.0;
+    tools::logger()->info(
+      "[COMM TOTAL] tx={} | mcu_rx={} | ack_span={} | lost={} ({:.2f}%)",
+      tot_tx_pkts_, tot_mcu_rx_, tot_ack_span_, tot_lost_, loss_pct);
+  }
   std::lock_guard<std::mutex> tx_lk(serial_tx_mutex_);
   if (!mock_mode_ && serial_.isOpen()) serial_.close();
 }
@@ -169,7 +181,23 @@ void Gimbal::send(io::VisionToGimbal vision_to_gimbal)
   std::lock_guard<std::mutex> lk(serial_tx_mutex_);
   if (!serial_.isOpen()) return;
   try {
-    serial_.write(reinterpret_cast<const uint8_t *>(&pkt), sizeof(pkt));
+    if (enable_seq_echo_) {
+      VisionToGimbalSeq spkt;
+      spkt.base = pkt;
+      const auto t_tx = std::chrono::steady_clock::now();
+      {
+        std::lock_guard<std::mutex> slk(seq_mutex_);
+        tx_seq_ = static_cast<uint16_t>(tx_seq_ + 1U);
+        if (tx_seq_ == 0U) tx_seq_ = 1U;
+        spkt.seq = tx_seq_;
+        tx_stamps_[spkt.seq & 0xFFU] = {spkt.seq, t_tx};
+        win_tx_pkts_++;
+        tot_tx_pkts_++;
+      }
+      serial_.write(reinterpret_cast<const uint8_t *>(&spkt), sizeof(spkt));
+    } else {
+      serial_.write(reinterpret_cast<const uint8_t *>(&pkt), sizeof(pkt));
+    }
   } catch (const std::exception & e) {
     tools::logger()->warn("[Gimbal] Failed to write serial: {}", e.what());
   }
@@ -197,7 +225,23 @@ void Gimbal::send(
   std::lock_guard<std::mutex> lk(serial_tx_mutex_);
   if (!serial_.isOpen()) return;
   try {
-    serial_.write(reinterpret_cast<const uint8_t *>(&pkt), sizeof(pkt));
+    if (enable_seq_echo_) {
+      VisionToGimbalSeq spkt;
+      spkt.base = pkt;
+      const auto t_tx = std::chrono::steady_clock::now();
+      {
+        std::lock_guard<std::mutex> slk(seq_mutex_);
+        tx_seq_ = static_cast<uint16_t>(tx_seq_ + 1U);
+        if (tx_seq_ == 0U) tx_seq_ = 1U;
+        spkt.seq = tx_seq_;
+        tx_stamps_[spkt.seq & 0xFFU] = {spkt.seq, t_tx};
+        win_tx_pkts_++;
+        tot_tx_pkts_++;
+      }
+      serial_.write(reinterpret_cast<const uint8_t *>(&spkt), sizeof(spkt));
+    } else {
+      serial_.write(reinterpret_cast<const uint8_t *>(&pkt), sizeof(pkt));
+    }
   } catch (const std::exception & e) {
     tools::logger()->warn("[Gimbal] Failed to write serial: {}", e.what());
   }
@@ -218,10 +262,10 @@ void Gimbal::read_thread()
   tools::logger()->info("[Gimbal] read_thread started.");
   int error_count = 0;
 
-  constexpr size_t kPktSize = sizeof(GimbalToVision);
+  const size_t kPktSize = enable_seq_echo_ ? sizeof(GimbalToVisionSeq) : sizeof(GimbalToVision);
   std::vector<uint8_t> buf;
   buf.reserve(256);
-  std::vector<GimbalToVision> batch;
+  std::vector<GimbalToVisionSeq> batch;
   batch.reserve(16);
   uint8_t tmp[64];
 
@@ -273,8 +317,13 @@ void Gimbal::read_thread()
       }
       if (buf.size() < kPktSize) break;
 
-      GimbalToVision pkt;
-      std::memcpy(&pkt, buf.data(), kPktSize);
+      GimbalToVisionSeq spkt{};
+      if (enable_seq_echo_) {
+        std::memcpy(&spkt, buf.data(), sizeof(GimbalToVisionSeq));
+      } else {
+        std::memcpy(&spkt.base, buf.data(), sizeof(GimbalToVision));
+      }
+      const GimbalToVision & pkt = spkt.base;
 
       // 多重软校验：过滤浮点载荷里偶发出现的假 's' (0x73) 字节，确保滑窗自动同步
       const bool mode_ok = (pkt.mode <= 3U);
@@ -295,7 +344,7 @@ void Gimbal::read_thread()
       }
 
       buf.erase(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(kPktSize));
-      batch.push_back(pkt);
+      batch.push_back(spkt);
     }
 
     if (batch.empty()) {
@@ -309,10 +358,60 @@ void Gimbal::read_thread()
     constexpr auto kMinStep = std::chrono::microseconds(100);
     const size_t n_batch = batch.size();
     for (size_t i = 0; i < n_batch; ++i) {
-      const auto & pkt = batch[i];
+      const auto & spkt = batch[i];
+      const auto & pkt = spkt.base;
       auto t_pkt = t_now - kNominalStep * static_cast<int64_t>(n_batch - 1 - i);
       if (has_last_ypr && t_pkt <= last_t) {
         t_pkt = last_t + kMinStep;
+      }
+
+      if (enable_seq_echo_) {
+        std::lock_guard<std::mutex> slk(seq_mutex_);
+        win_rx_imu_++;
+        if (spkt.ack_seq != 0U || spkt.rx_cnt != 0U) {
+          if (!has_ack_) {
+            has_ack_ = true;
+            last_ack_seq_ = spkt.ack_seq;
+            last_rx_cnt_ = spkt.rx_cnt;
+            last_ack_time_ = t_pkt;
+          } else if (spkt.ack_seq != last_ack_seq_ || spkt.rx_cnt != last_rx_cnt_) {
+            // 视觉 seq 跳过 0 (1..65535 循环)，计算跨度时扣除回绕 0
+            uint16_t d_seq = static_cast<uint16_t>(spkt.ack_seq - last_ack_seq_);
+            if (spkt.ack_seq < last_ack_seq_ && last_ack_seq_ > 60000U && spkt.ack_seq < 5000U) {
+              d_seq = static_cast<uint16_t>(d_seq - 1U);
+            }
+            const uint16_t d_rx = static_cast<uint16_t>(spkt.rx_cnt - last_rx_cnt_);
+            if (d_seq > 500U || d_rx > 500U) {
+              tools::logger()->warn(
+                "[COMM] seq/rx_cnt jump reset (ack {}->{}, rx_cnt {}->{})",
+                last_ack_seq_, spkt.ack_seq, last_rx_cnt_, spkt.rx_cnt);
+            } else {
+              win_ack_span_ += static_cast<int>(d_seq);
+              win_mcu_rx_ += static_cast<int>(d_rx);
+              const int lost = (d_seq > d_rx) ? static_cast<int>(d_seq - d_rx) : 0;
+              win_lost_ += lost;
+              tot_ack_span_ += d_seq;
+              tot_mcu_rx_ += d_rx;
+              tot_lost_ += lost;
+
+              const double gap_ms = tools::delta_time(t_pkt, last_ack_time_) * 1000.0;
+              if (gap_ms > win_max_gap_ms_) win_max_gap_ms_ = gap_ms;
+
+              const auto & stamp = tx_stamps_[spkt.ack_seq & 0xFFU];
+              if (stamp.seq == spkt.ack_seq) {
+                const double rtt_ms = tools::delta_time(t_pkt, stamp.t) * 1000.0;
+                if (rtt_ms >= 0.0 && rtt_ms < 500.0) {
+                  win_rtt_sum_ms_ += rtt_ms;
+                  win_rtt_cnt_++;
+                  if (rtt_ms > win_rtt_max_ms_) win_rtt_max_ms_ = rtt_ms;
+                }
+              }
+            }
+            last_ack_seq_ = spkt.ack_seq;
+            last_rx_cnt_ = spkt.rx_cnt;
+            last_ack_time_ = t_pkt;
+          }
+        }
       }
 
       rx_data_ = pkt;
@@ -369,6 +468,25 @@ void Gimbal::read_thread()
         rx_history_.push_back({q, t_pkt});
         while (rx_history_.size() > 1024) rx_history_.pop_front();
         if (was_empty) rx_cv_.notify_all();
+      }
+    }
+
+    if (enable_seq_echo_) {
+      const double win_dt = tools::delta_time(t_now, comm_win_t0_);
+      if (win_dt >= 1.0) {
+        std::lock_guard<std::mutex> slk(seq_mutex_);
+        const double loss_pct =
+          (win_ack_span_ > 0) ? (100.0 * win_lost_ / static_cast<double>(win_ack_span_)) : 0.0;
+        const double rtt_avg = (win_rtt_cnt_ > 0) ? (win_rtt_sum_ms_ / win_rtt_cnt_) : 0.0;
+        const double stale_ms = has_ack_ ? (tools::delta_time(t_now, last_ack_time_) * 1000.0) : -1.0;
+        const double imu_hz = win_rx_imu_ / win_dt;
+        tools::logger()->info(
+          "[COMM] tx={} | mcu_rx={} (span={}, lost={}, {:.1f}%) | ack_seq={} (stale={:.0f}ms) | rtt={:.1f}ms (max={:.1f}ms) | max_gap={:.1f}ms | imu={:.0f}Hz",
+          win_tx_pkts_, win_mcu_rx_, win_ack_span_, win_lost_, loss_pct, last_ack_seq_, stale_ms,
+          rtt_avg, win_rtt_max_ms_, win_max_gap_ms_, imu_hz);
+        comm_win_t0_ = t_now;
+        win_tx_pkts_ = win_rx_imu_ = win_ack_span_ = win_mcu_rx_ = win_lost_ = win_rtt_cnt_ = 0;
+        win_rtt_sum_ms_ = win_rtt_max_ms_ = win_max_gap_ms_ = 0.0;
       }
     }
   }
